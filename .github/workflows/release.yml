@@ -1,0 +1,36 @@
+# Pushing a tag such as v0.1.0 builds the installer and publishes a release. Installed copies offer it as an update.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check version matches tag
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$ver" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml version $ver does not match tag $env:GITHUB_REF_NAME" }
+          "VERSION=$ver" >> $env:GITHUB_ENV
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" installer\setup.iss
+          if ($LASTEXITCODE) { throw "Inno Setup failed" }
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME "dist/Waypoint-$env:VERSION-setup.exe" --title "Waypoint $env:GITHUB_REF_NAME" --generate-notes
