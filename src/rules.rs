@@ -1,100 +1,186 @@
 //! Settings, what a rule means, and which routes and firewall permits follow. No Windows calls here.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 pub const LEAGUE: &str = "preset:league";
+const MAX_RULES: usize = 500;
+const MAX_PROFILES: usize = 20;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+/// An address range, IPv4 or IPv6.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct Prefix {
-    pub addr: u32,
+    pub addr: IpAddr,
     pub len: u8,
 }
 
+pub fn width(ip: IpAddr) -> u8 {
+    if ip.is_ipv4() { 32 } else { 128 }
+}
+
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(a) => u32::from(a).into(),
+        IpAddr::V6(a) => a.into(),
+    }
+}
+
+fn mask(len: u8, width: u8) -> u128 {
+    let host = u32::from(width - len.min(width));
+    let all = u128::MAX >> (128 - u32::from(width));
+    all & u128::MAX.checked_shl(host).unwrap_or(0)
+}
+
 impl Prefix {
-    pub fn new(ip: Ipv4Addr, len: u8) -> Self {
-        Prefix { addr: u32::from(ip) & mask(len), len }
+    pub fn new(ip: IpAddr, len: u8) -> Self {
+        let len = len.min(width(ip));
+        let net = bits(ip) & mask(len, width(ip));
+        let addr = match ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(net as u32)),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(net)),
+        };
+        Prefix { addr, len }
     }
-    pub fn ip(self) -> Ipv4Addr {
-        self.addr.into()
+    pub fn host(ip: IpAddr) -> Self {
+        Prefix { addr: ip, len: width(ip) }
     }
-    pub fn mask(self) -> u32 {
-        mask(self.len)
+    pub fn is_v6(self) -> bool {
+        self.addr.is_ipv6()
     }
-    pub fn contains(self, ip: u32) -> bool {
-        ip & self.mask() == self.addr
+    pub fn contains(self, ip: IpAddr) -> bool {
+        ip.is_ipv6() == self.is_v6() && bits(ip) & mask(self.len, width(ip)) == bits(self.addr)
     }
     fn overlaps(self, other: Prefix) -> bool {
         self.contains(other.addr) || other.contains(self.addr)
     }
 }
 
-fn mask(len: u8) -> u32 {
-    u32::MAX.checked_shl(32 - u32::from(len.min(32))).unwrap_or(0)
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.len == width(self.addr) { write!(f, "{}", self.addr) } else { write!(f, "{}/{}", self.addr, self.len) }
+    }
 }
+
+const LOCAL: &str = "That is on your local network; it already connects directly.";
+const NOT_PUBLIC: &str = "That is not an internet address.";
 
 /// Ranges a rule may never touch: rerouting them would break the tailnet or the local network.
 pub fn reserved(p: Prefix) -> Option<&'static str> {
+    let v4 = |a: [u8; 4], len| Prefix::new(IpAddr::from(a), len);
+    let v6 = |a: u16, len| Prefix::new(IpAddr::from([a, 0, 0, 0, 0, 0, 0, 0]), len);
     let ranges = [
-        ([100, 64, 0, 0], 10, "That is a Tailscale address; it always goes through Tailscale."),
-        ([10, 0, 0, 0], 8, LOCAL),
-        ([172, 16, 0, 0], 12, LOCAL),
-        ([192, 168, 0, 0], 16, LOCAL),
-        ([169, 254, 0, 0], 16, LOCAL),
-        ([127, 0, 0, 0], 8, "That address is this PC itself."),
-        ([0, 0, 0, 0], 8, "That is not an internet address."),
-        ([224, 0, 0, 0], 3, "That is not an internet address."),
+        (v4([100, 64, 0, 0], 10), "That is a Tailscale address; it always goes through Tailscale."),
+        (v4([10, 0, 0, 0], 8), LOCAL),
+        (v4([172, 16, 0, 0], 12), LOCAL),
+        (v4([192, 168, 0, 0], 16), LOCAL),
+        (v4([169, 254, 0, 0], 16), LOCAL),
+        (v4([127, 0, 0, 0], 8), "That address is this PC itself."),
+        (v4([0, 0, 0, 0], 8), NOT_PUBLIC),
+        (v4([224, 0, 0, 0], 3), NOT_PUBLIC),
+        (v6(0, 8), NOT_PUBLIC),
+        (v6(0xfc00, 7), "That is a local or Tailscale address; it is never rerouted."),
+        (v6(0xfe80, 10), LOCAL),
+        (v6(0xff00, 8), NOT_PUBLIC),
     ];
-    ranges.iter().find(|(a, l, _)| p.overlaps(Prefix::new((*a).into(), *l))).map(|r| r.2)
+    ranges.iter().find(|r| p.overlaps(r.0)).map(|r| r.1)
 }
-const LOCAL: &str = "That is on your local network; it already connects directly.";
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Target {
     Net(Prefix),
-    Domain(String),
+    /// `wildcard` also covers every subdomain.
+    Domain { name: String, wildcard: bool },
     League,
 }
 
-/// Accepts a link, a domain, an IPv4 address or a range such as 1.2.3.0/24.
+impl Target {
+    /// The form kept in the settings file.
+    pub fn canonical(&self) -> String {
+        match self {
+            Target::Net(p) => p.to_string(),
+            Target::Domain { name, wildcard: true } => format!("*.{name}"),
+            Target::Domain { name, .. } => name.clone(),
+            Target::League => LEAGUE.into(),
+        }
+    }
+    /// Whether a looked-up name belongs to this rule.
+    pub fn covers(&self, host: &str) -> bool {
+        let Target::Domain { name, wildcard } = self else { return false };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if *wildcard {
+            host == *name || host.strip_suffix(name.as_str()).is_some_and(|h| h.ends_with('.'))
+        } else {
+            host == *name || host.strip_prefix("www.") == Some(name.as_str()) || name.strip_prefix("www.") == Some(host.as_str())
+        }
+    }
+    /// The names looked up regularly for this rule (both spellings, since sites redirect between them).
+    pub fn hosts(&self) -> Vec<String> {
+        match self {
+            Target::Domain { name, wildcard: false } => {
+                let other = name.strip_prefix("www.").map_or_else(|| format!("www.{name}"), String::from);
+                vec![name.clone(), other]
+            }
+            Target::Domain { name, .. } => vec![name.clone()],
+            _ => vec![],
+        }
+    }
+}
+
+/// The host part of what follows `://` in a link.
+fn url_host(rest: &str) -> &str {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    if let Some(inside) = host.strip_prefix('[') {
+        return inside.split(']').next().unwrap_or("");
+    }
+    match host.split_once(':') {
+        Some((h, port)) if !port.contains(':') => h,
+        _ => host,
+    }
+}
+
+/// Accepts a link, a domain (also `*.example.com`), an IPv4 or IPv6 address, or a range.
 pub fn parse_target(input: &str) -> Result<Target, String> {
     let s = input.trim();
     if s == LEAGUE {
         return Ok(Target::League);
     }
-    let (net, bits) = match s.split_once("://") {
+    let (net, range) = match s.split_once("://") {
         // A link: only its host matters, never a range.
-        Some((_, rest)) => (rest.split(['/', '?', '#', ':']).next().unwrap_or(""), None),
+        Some((_, rest)) => (url_host(rest), None),
         None => s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b))),
     };
-    if let Ok(ip) = net.parse::<Ipv4Addr>() {
-        let len = match bits {
-            None | Some("") => 32,
-            Some(b) => b.parse::<u8>().ok().filter(|l| *l <= 32).ok_or("A range ends in /8 to /32.")?,
+    let net = net.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(net);
+    if let Ok(ip) = net.parse::<IpAddr>() {
+        let full = width(ip);
+        let len = match range {
+            None | Some("") => full,
+            Some(b) => b.parse::<u8>().ok().filter(|l| *l <= full).ok_or("A range ends in a number, such as /24.")?,
         };
-        if len < 8 {
-            return Err("That range is too large. Use /8 or smaller ranges, or switch the mode.".into());
+        let min = if ip.is_ipv4() { 8 } else { 16 };
+        if len < min {
+            return Err(format!("That range is too large. Use /{min} or smaller ranges, or switch the mode."));
         }
         let p = Prefix::new(ip, len);
         return reserved(p).map_or(Ok(Target::Net(p)), |why| Err(why.into()));
     }
-    let host = s.split_once("://").map_or(s, |x| x.1);
-    let host = host.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    if host.matches(':').count() > 1 || host.starts_with('[') {
-        return Err("IPv6 addresses aren't supported yet.".into());
-    }
-    let host = host.split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
-    if host.contains('*') {
-        return Err("Wildcards aren't supported. Add each name, such as images.example.com.".into());
+    let host = url_host(s.split_once("://").map_or(s, |x| x.1)).trim_end_matches('.').to_ascii_lowercase();
+    let (name, wildcard) = match host.strip_prefix("*.") {
+        Some(rest) => (rest.to_string(), true),
+        None => (host, false),
+    };
+    if name.contains('*') {
+        return Err("A * only works at the start, such as *.example.com.".into());
     }
     let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let valid = host.len() <= 253 && host.contains('.') && host.split('.').all(label) && host.rsplit('.').next().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphabetic()));
-    if valid {
-        Ok(Target::Domain(host))
-    } else {
+    let valid = name.len() <= 253 && name.contains('.') && name.split('.').all(label) && name.rsplit('.').next().is_some_and(|t| t.chars().any(|c| c.is_ascii_alphabetic()));
+    if !valid {
         Err(format!("\"{s}\" isn't a link, domain or IP address."))
+    } else if name == "ts.net" || name.ends_with(".ts.net") {
+        Err("Tailscale names always go through Tailscale.".into())
+    } else {
+        Ok(Target::Domain { name, wildcard })
     }
 }
 
@@ -107,39 +193,53 @@ pub enum Mode {
     Direct,
 }
 
+fn zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn no(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Rule {
     pub target: String,
     pub on: bool,
+    /// Unix time at which the rule switches itself off; 0 means never.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub until: u64,
+    /// Only while the game is running (League preset).
+    #[serde(default, skip_serializing_if = "no")]
+    pub auto: bool,
+}
+
+impl Rule {
+    pub fn new(target: impl Into<String>, on: bool) -> Self {
+        Rule { target: target.into(), on, until: 0, auto: false }
+    }
+    pub fn active(&self, now: u64, game: bool) -> bool {
+        self.on && (self.until == 0 || now < self.until) && (!self.auto || game)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Config {
-    pub on: bool,
+pub struct Profile {
+    pub name: String,
     pub mode: Mode,
     /// Used in `ViaExit` mode: these go direct.
     pub direct: Vec<Rule>,
     /// Used in `Direct` mode: these go through the exit node.
     pub exit: Vec<Rule>,
-    pub tray: bool,
 }
 
-impl Default for Config {
+impl Default for Profile {
     fn default() -> Self {
-        Config { on: true, mode: Mode::ViaExit, direct: vec![Rule { target: LEAGUE.into(), on: false }], exit: vec![], tray: true }
+        Profile { name: "Default".into(), mode: Mode::ViaExit, direct: vec![Rule::new(LEAGUE, false)], exit: vec![] }
     }
 }
 
-impl Config {
-    /// A missing file means defaults; a damaged one is an error, so it is never silently overwritten.
-    pub fn load(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("The settings file is damaged ({e}): {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(format!("Couldn't read the settings: {e}")),
-        }
-    }
+impl Profile {
     pub fn list(&self) -> &[Rule] {
         match self.mode {
             Mode::ViaExit => &self.direct,
@@ -152,29 +252,178 @@ impl Config {
             Mode::Direct => &mut self.exit,
         }
     }
-    /// Adds every link, domain or address in `text` to the current list. Returns how many, plus the problems.
-    pub fn add(&mut self, text: &str) -> (usize, Vec<String>) {
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub on: bool,
+    pub tray: bool,
+    /// Waypoint answers lookups for listed names itself.
+    pub dns: bool,
+    pub notify: bool,
+    /// Ctrl+Alt+W switches to the next profile.
+    pub hotkey: bool,
+    pub paused_until: u64,
+    pub active: usize,
+    /// Never empty once loaded.
+    pub profiles: Vec<Profile>,
+    // Version 0.1.0 kept one list at the top level; `parse` moves it into a profile.
+    #[serde(skip_serializing)]
+    mode: Option<Mode>,
+    #[serde(skip_serializing)]
+    direct: Option<Vec<Rule>>,
+    #[serde(skip_serializing)]
+    exit: Option<Vec<Rule>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { on: true, tray: true, dns: true, notify: true, hotkey: true, paused_until: 0, active: 0, profiles: vec![Profile::default()], mode: None, direct: None, exit: None }
+    }
+}
+
+impl Config {
+    fn parse(json: &str) -> Result<Config, serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let has_profiles = value.get("profiles").and_then(|p| p.as_array()).is_some_and(|p| !p.is_empty());
+        let mut c: Config = serde_json::from_value(value)?;
+        let (mode, direct, exit) = (c.mode.take(), c.direct.take(), c.exit.take());
+        if !has_profiles {
+            let base = Profile::default();
+            c.profiles = vec![Profile { mode: mode.unwrap_or_default(), direct: direct.unwrap_or(base.direct), exit: exit.unwrap_or_default(), name: base.name }];
+        }
+        c.active = c.active.min(c.profiles.len() - 1);
+        Ok(c)
+    }
+
+    /// A missing file means defaults; a damaged one is an error, so it is never silently overwritten.
+    pub fn load(path: &Path) -> Result<Config, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Config::parse(&s).map_err(|e| format!("The settings file is damaged ({e}): {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("Couldn't read the settings: {e}")),
+        }
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profiles[self.active.min(self.profiles.len() - 1)]
+    }
+    pub fn profile_mut(&mut self) -> &mut Profile {
+        let i = self.active.min(self.profiles.len() - 1);
+        &mut self.profiles[i]
+    }
+
+    pub fn paused(&self, now: u64) -> bool {
+        self.paused_until > now
+    }
+    /// Switched on and not paused.
+    pub fn running(&self, now: u64) -> bool {
+        self.on && !self.paused(now)
+    }
+
+    /// Switches off whatever ran out of time. True when something changed.
+    pub fn expire(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        if self.paused_until != 0 && self.paused_until <= now {
+            self.paused_until = 0;
+            changed = true;
+        }
+        for p in &mut self.profiles {
+            for r in p.direct.iter_mut().chain(p.exit.iter_mut()) {
+                if r.until != 0 && r.until <= now {
+                    (r.on, r.until, changed) = (false, 0, true);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Adds every link, domain or address in `text` to the current list, until `until` when it isn't 0.
+    /// Returns how many, plus the problems.
+    pub fn add(&mut self, text: &str, until: u64) -> (usize, Vec<String>) {
         let (mut added, mut errors) = (0, vec![]);
-        for word in text.split([' ', ',', ';', '\n', '\r', '\t']).filter(|w| !w.is_empty()) {
+        for word in words(text) {
             let target = match parse_target(word) {
-                Ok(Target::Domain(d)) => d,
-                Ok(Target::Net(p)) if p.len == 32 => p.ip().to_string(),
-                Ok(Target::Net(p)) => format!("{}/{}", p.ip(), p.len),
-                Ok(Target::League) => LEAGUE.into(),
+                Ok(t) => t.canonical(),
                 Err(e) => {
                     errors.push(e);
                     continue;
                 }
             };
-            let list = self.list_mut();
-            match list.iter_mut().find(|r| r.target == target) {
-                Some(r) => r.on = true,
-                None => list.push(Rule { target, on: true }),
+            let list = self.profile_mut().list_mut();
+            match list.iter().position(|r| r.target == target) {
+                Some(i) => (list[i].on, list[i].until) = (true, until),
+                None if list.len() >= MAX_RULES => {
+                    errors.push(format!("A list holds at most {MAX_RULES} rules."));
+                    break;
+                }
+                None => list.push(Rule { until, ..Rule::new(target, true) }),
             }
             added += 1;
         }
         (added, errors)
     }
+
+    /// A new profile starting as a copy of the current one.
+    pub fn add_profile(&mut self, name: &str) -> Result<(), String> {
+        let name = clean_name(name).ok_or("Give the profile a name.")?;
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(format!("At most {MAX_PROFILES} profiles."));
+        }
+        if self.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+            return Err("There is already a profile with that name.".into());
+        }
+        let copy = Profile { name, ..self.profile().clone() };
+        self.profiles.push(copy);
+        self.active = self.profiles.len() - 1;
+        Ok(())
+    }
+
+    pub fn remove_profile(&mut self, index: usize) {
+        if self.profiles.len() > 1 && index < self.profiles.len() {
+            self.profiles.remove(index);
+            if self.active >= index {
+                self.active = self.active.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Takes the profiles from an exported file, checking every rule. Settings of this PC stay as they are.
+    /// Returns how many rules were left out because they weren't valid.
+    pub fn import(&mut self, json: &str) -> Result<usize, String> {
+        if json.len() > 1_000_000 {
+            return Err("That file is too large to be a Waypoint export.".into());
+        }
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|_| "That isn't a Waypoint export.")?;
+        if value.get("profiles").is_none() && value.get("direct").is_none() {
+            return Err("That isn't a Waypoint export.".into());
+        }
+        let mut incoming = Config::parse(json).map_err(|e| format!("That file couldn't be read: {e}"))?;
+        let mut dropped = 0;
+        incoming.profiles.truncate(MAX_PROFILES);
+        for (i, p) in incoming.profiles.iter_mut().enumerate() {
+            p.name = clean_name(&p.name).unwrap_or_else(|| format!("Profile {}", i + 1));
+            for list in [&mut p.direct, &mut p.exit] {
+                let before = list.len();
+                list.retain_mut(|r| parse_target(&r.target).map(|t| r.target = t.canonical()).is_ok());
+                list.truncate(MAX_RULES);
+                dropped += before - list.len();
+            }
+        }
+        self.active = incoming.active.min(incoming.profiles.len() - 1);
+        self.profiles = incoming.profiles;
+        Ok(dropped)
+    }
+}
+
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split([' ', ',', ';', '\n', '\r', '\t']).filter(|w| !w.is_empty())
+}
+
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Writes beside the file and renames, so a crash never leaves half a file.
@@ -196,32 +445,45 @@ pub enum Via {
 #[derive(Default, PartialEq, Debug)]
 pub struct Plan {
     pub routes: BTreeMap<Prefix, Via>,
-    /// Destinations allowed past Tailscale's firewall; /0 means all of them.
+    /// Destinations allowed past Tailscale's firewall; a /0 means all of that family.
     pub permits: BTreeSet<Prefix>,
 }
 
-/// `listed` are the resolved prefixes of the enabled rules in the current mode.
-pub fn plan(config: &Config, exit_active: bool, listed: &[Prefix]) -> Plan {
+/// What the PC can currently reach.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Reach {
+    pub exit4: bool,
+    pub exit6: bool,
+    pub direct6: bool,
+}
+
+/// `listed` are the resolved ranges of the active rules in the current mode.
+pub fn plan(mode: Mode, running: bool, reach: Reach, listed: &[Prefix]) -> Plan {
     let mut plan = Plan::default();
     // With no exit node selected in Tailscale everything is direct already.
-    if !config.on || !exit_active {
+    if !running || !reach.exit4 {
         return plan;
     }
-    let listed = listed.iter().copied().filter(|p| p.len >= 8 && reserved(*p).is_none());
-    match config.mode {
+    let listed = listed.iter().copied().filter(|p| p.len >= if p.is_v6() { 16 } else { 8 } && reserved(*p).is_none());
+    match mode {
         Mode::ViaExit => {
-            for p in listed {
+            for p in listed.filter(|p| !p.is_v6() || reach.direct6) {
                 plan.routes.insert(p, Via::Direct);
                 plan.permits.insert(p);
             }
         }
         Mode::Direct => {
             // Two halves beat Tailscale's single default route without touching it.
-            for half in [Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0)] {
-                plan.routes.insert(Prefix::new(half, 1), Via::Direct);
+            let mut families = vec![(IpAddr::from([0u8; 4]), IpAddr::from([128, 0, 0, 0]))];
+            if reach.direct6 {
+                families.push((IpAddr::from([0u16; 8]), IpAddr::from([0x8000, 0, 0, 0, 0, 0, 0, 0])));
             }
-            plan.permits.insert(Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
-            plan.routes.extend(listed.map(|p| (p, Via::Exit)));
+            for (low, high) in families {
+                plan.routes.insert(Prefix::new(low, 1), Via::Direct);
+                plan.routes.insert(Prefix::new(high, 1), Via::Direct);
+                plan.permits.insert(Prefix::new(low, 0));
+            }
+            plan.routes.extend(listed.filter(|p| !p.is_v6() || reach.exit6).map(|p| (p, Via::Exit)));
         }
     }
     plan
@@ -237,53 +499,131 @@ mod tests {
             other => panic!("{s}: {other:?}"),
         }
     }
+    fn domain(name: &str, wildcard: bool) -> Target {
+        Target::Domain { name: name.into(), wildcard }
+    }
+    const V4: Reach = Reach { exit4: true, exit6: true, direct6: false };
 
     #[test]
     fn reads_links_domains_and_addresses() {
-        for s in ["https://user@Images.Example.com:443/a/b.png?x=1", "images.example.com.", " images.example.com "] {
-            assert_eq!(parse_target(s), Ok(Target::Domain("images.example.com".into())), "{s}");
+        for s in ["https://user@Images.Example.com:443/a/b.png?x=1", "images.example.com.", " images.example.com ", "images.example.com/a.png"] {
+            assert_eq!(parse_target(s), Ok(domain("images.example.com", false)), "{s}");
         }
-        assert_eq!(p("1.2.3.4"), Prefix::new([1, 2, 3, 4].into(), 32));
-        assert_eq!(p("1.2.3.200/24"), Prefix::new([1, 2, 3, 0].into(), 24));
-        assert_eq!(p("http://8.8.8.8/"), Prefix::new([8, 8, 8, 8].into(), 32));
+        assert_eq!(parse_target("*.Example.com"), Ok(domain("example.com", true)));
+        assert_eq!(p("1.2.3.4").to_string(), "1.2.3.4");
+        assert_eq!(p("1.2.3.200/24").to_string(), "1.2.3.0/24");
+        assert_eq!(p("http://8.8.8.8:80/"), p("8.8.8.8"));
+        assert_eq!(p("2606:4700::1111").to_string(), "2606:4700::1111");
+        assert_eq!(p("[2606:4700::1111]"), p("2606:4700::1111"));
+        assert_eq!(p("https://[2606:4700::1111]:443/x"), p("2606:4700::1111"));
+        assert_eq!(p("2606:4700:aaaa::/32").to_string(), "2606:4700::/32");
     }
 
     #[test]
     fn refuses_what_would_break_the_network() {
-        for s in ["100.100.100.100", "192.168.1.1", "10.0.0.0/8", "127.0.0.1", "0.0.0.0/0", "8.0.0.0/7", "1.2.3.4/33", "*.example.com", "localhost", "2001:db8::1", "1.2.3", ""] {
+        for s in [
+            "100.100.100.100", "192.168.1.1", "10.0.0.0/8", "127.0.0.1", "0.0.0.0/0", "8.0.0.0/7", "1.2.3.4/33", "*.com", "a.*.com", "localhost",
+            "::1", "fe80::1", "fd7a:115c:a1e0::53", "ff02::1", "::ffff:192.168.0.1", "::/0", "2000::/3", "pc.tail1234.ts.net", "*.ts.net", "1.2.3", "",
+        ] {
             assert!(parse_target(s).is_err(), "{s}");
         }
     }
 
     #[test]
+    fn names_match_their_rules() {
+        let exact = domain("example.com", false);
+        assert!(exact.covers("example.com") && exact.covers("WWW.example.com.") && !exact.covers("img.example.com"));
+        let wild = domain("example.com", true);
+        assert!(wild.covers("a.b.example.com") && wild.covers("example.com") && !wild.covers("badexample.com") && !wild.covers("example.com.evil.net"));
+        assert_eq!(exact.hosts(), ["example.com", "www.example.com"]);
+    }
+
+    #[test]
     fn adding_skips_duplicates_and_reports_bad_words() {
         let mut c = Config::default();
-        let (n, errors) = c.add("https://a.com/x.png, a.com nonsense 1.2.3.4");
-        assert_eq!((n, errors.len(), c.direct.len(), c.exit.len()), (3, 1, 3, 0));
+        let (n, errors) = c.add("https://a.com/x.png, a.com nonsense 1.2.3.4", 0);
+        assert_eq!((n, errors.len(), c.profile().direct.len(), c.profile().exit.len()), (3, 1, 3, 0));
+    }
+
+    #[test]
+    fn temporary_rules_and_pauses_run_out() {
+        let mut c = Config::default();
+        c.add("a.com", 100);
+        c.paused_until = 50;
+        assert!(c.paused(49) && !c.running(49) && c.running(50));
+        assert!(c.profile().direct[1].active(99, false) && !c.profile().direct[1].active(100, false));
+        assert!(c.expire(100));
+        assert_eq!((c.profile().direct[1].on, c.profile().direct[1].until, c.paused_until), (false, 0, 0));
+        assert!(!c.expire(100));
+    }
+
+    #[test]
+    fn auto_rules_need_the_game() {
+        let r = Rule { auto: true, ..Rule::new(LEAGUE, true) };
+        assert!(!r.active(1, false) && r.active(1, true));
+    }
+
+    #[test]
+    fn settings_from_the_first_version_are_kept() {
+        let old = r#"{"on":false,"mode":"Direct","direct":[{"target":"a.com","on":true}],"exit":[{"target":"b.com","on":true}],"tray":false}"#;
+        let c = Config::parse(old).unwrap();
+        assert_eq!((c.on, c.tray, c.dns, c.profiles.len(), c.profile().mode), (false, false, true, 1, Mode::Direct));
+        assert_eq!((c.profile().direct[0].target.as_str(), c.profile().exit[0].target.as_str()), ("a.com", "b.com"));
+        // and survive a save and reload
+        assert_eq!(Config::parse(&serde_json::to_string(&c).unwrap()).unwrap(), c);
+        assert_eq!(Config::parse("{}").unwrap(), Config::default());
+        assert_eq!(Config::parse(r#"{"profiles":[],"active":7}"#).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn profiles_copy_and_remove() {
+        let mut c = Config::default();
+        c.add_profile("  Gaming ").unwrap();
+        assert!(c.add_profile("gaming").is_err() && c.add_profile("   ").is_err());
+        assert_eq!((c.active, c.profile().name.as_str()), (1, "Gaming"));
+        c.remove_profile(1);
+        c.remove_profile(0); // the last one stays
+        assert_eq!((c.profiles.len(), c.active), (1, 0));
+    }
+
+    #[test]
+    fn imports_check_every_rule() {
+        let mut c = Config { tray: false, ..Config::default() };
+        let file = r#"{"tray":true,"active":9,"profiles":[{"name":"","mode":"ViaExit","direct":[{"target":"HTTPS://A.com/x","on":true},{"target":"192.168.1.1","on":true},{"target":"';calc","on":true}]}]}"#;
+        assert_eq!(c.import(file), Ok(2));
+        assert_eq!((c.tray, c.active, c.profile().name.as_str(), c.profile().direct[0].target.as_str()), (false, 0, "Profile 1", "a.com"));
+        let before = c.clone();
+        for bad in ["", "[]", "{}", "{\"x\":1}", "not json"] {
+            assert!(c.import(bad).is_err(), "{bad}");
+        }
+        assert_eq!(c, before);
     }
 
     #[test]
     fn via_exit_mode_routes_only_the_list_direct() {
-        let c = Config::default();
-        let plan = plan(&c, true, &[p("1.2.3.4"), Prefix::new([192, 168, 0, 1].into(), 32)]);
-        assert_eq!(plan.routes.into_iter().collect::<Vec<_>>(), [(p("1.2.3.4"), Via::Direct)]);
-        assert_eq!(plan.permits.into_iter().collect::<Vec<_>>(), [p("1.2.3.4")]);
+        let out = plan(Mode::ViaExit, true, V4, &[p("1.2.3.4"), Prefix::host(IpAddr::from([192, 168, 0, 1])), p("2606:4700::1111")]);
+        // no direct IPv6 here, and never a local address
+        assert_eq!(out.routes.into_iter().collect::<Vec<_>>(), [(p("1.2.3.4"), Via::Direct)]);
+        assert_eq!(out.permits.into_iter().collect::<Vec<_>>(), [p("1.2.3.4")]);
+        let six = plan(Mode::ViaExit, true, Reach { direct6: true, ..V4 }, &[p("2606:4700::1111")]);
+        assert_eq!(six.routes.len(), 1);
     }
 
     #[test]
     fn direct_mode_sends_everything_direct_but_the_list() {
-        let c = Config { mode: Mode::Direct, ..Config::default() };
-        let plan = plan(&c, true, &[p("1.2.3.4")]);
-        assert_eq!(plan.routes.len(), 3);
-        assert_eq!(plan.routes[&p("1.2.3.4")], Via::Exit);
-        assert_eq!(plan.permits.into_iter().collect::<Vec<_>>(), [Prefix { addr: 0, len: 0 }]);
+        let out = plan(Mode::Direct, true, V4, &[p("1.2.3.4"), p("2606:4700::1111")]);
+        // two IPv4 halves, the IPv4 rule, and the IPv6 rule through the exit node
+        assert_eq!(out.routes.len(), 4);
+        assert_eq!(out.routes[&p("1.2.3.4")], Via::Exit);
+        assert_eq!(out.permits.into_iter().collect::<Vec<_>>(), [Prefix::new(IpAddr::from([0u8; 4]), 0)]);
+        let six = plan(Mode::Direct, true, Reach { direct6: true, ..V4 }, &[]);
+        assert_eq!((six.routes.len(), six.permits.len()), (4, 2));
     }
 
     #[test]
     fn nothing_changes_when_off_or_without_an_exit_node() {
-        let off = Config { on: false, mode: Mode::Direct, ..Config::default() };
-        assert_eq!(plan(&off, true, &[p("1.2.3.4")]), Plan::default());
-        assert_eq!(plan(&Config::default(), false, &[p("1.2.3.4")]), Plan::default());
+        assert_eq!(plan(Mode::Direct, false, V4, &[p("1.2.3.4")]), Plan::default());
+        assert_eq!(plan(Mode::ViaExit, true, Reach::default(), &[p("1.2.3.4")]), Plan::default());
     }
 
     #[test]

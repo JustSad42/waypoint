@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod agent;
+mod dns;
 mod engine;
 mod net;
+mod probe;
 mod rules;
 mod system;
 mod ui;
@@ -11,7 +13,7 @@ mod wfp;
 /// Asks the background process to stop and waits for its routes to be removed.
 fn quit_agent() {
     system::signal("Quit");
-    for _ in 0..100 {
+    for _ in 0..200 {
         if !system::is_claimed(system::AGENT) {
             break;
         }
@@ -32,6 +34,8 @@ fn main() {
         Some("--remove") => {
             quit_agent();
             let _ = system::set_autostart(false);
+            // in case a copy was killed and left its lookup rules behind
+            let _ = system::set_name_rules(&Default::default());
         }
         _ => {
             if !system::is_claimed(system::AGENT) {

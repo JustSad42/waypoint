@@ -1,19 +1,28 @@
-//! Turns the settings into live routes and permits, and keeps them right as things change.
-use crate::rules::{self, parse_target, plan, Config, Prefix, Target, Via};
-use crate::{net, system, wfp};
+//! Turns the settings into live routes, permits and name rules, and keeps them right as things change.
+use crate::rules::{self, parse_target, plan, Config, Mode, Prefix, Reach, Target, Via};
+use crate::{dns, net, probe, system, wfp};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-use std::time::{Duration, Instant, SystemTime};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Addresses a name answered with stay routed this long: big sites rotate between many.
-const REMEMBER: Duration = Duration::from_secs(3600);
+/// Addresses a name answered with stay routed this long: connections outlive the lookup that started them.
+const REMEMBER: Duration = Duration::from_secs(6 * 3600);
 const RESOLVE_EVERY: Duration = Duration::from_secs(60);
+const MAX_NAMES: usize = 3000;
+const TAILSCALE_DNS: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 #[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct RuleStatus {
     pub addresses: usize,
     pub error: Option<String>,
+    /// An "only while the game runs" rule that is waiting for it.
+    pub waiting: bool,
 }
 
 /// What the window shows. Written by the background process.
@@ -21,14 +30,19 @@ pub struct RuleStatus {
 #[serde(default)]
 pub struct Status {
     pub exit_active: bool,
+    /// None until the exit node has been pinged.
+    pub exit_online: Option<bool>,
+    pub game: bool,
     pub routes: usize,
     pub rules: BTreeMap<String, RuleStatus>,
+    pub warnings: Vec<String>,
+    pub dns_error: Option<String>,
     pub error: Option<String>,
 }
 
 #[derive(Default)]
 struct Name {
-    seen: HashMap<Ipv4Addr, Instant>,
+    seen: HashMap<IpAddr, Instant>,
     asked: Option<Instant>,
     error: Option<String>,
 }
@@ -36,28 +50,30 @@ struct Name {
 #[derive(Default)]
 pub struct Engine {
     installed: Vec<net::Route>,
+    /// What the route file on disk says, so it is only rewritten when it changes.
+    noted: Vec<net::Route>,
     permits: Option<wfp::Permits>,
     names: HashMap<String, Name>,
     riot: Vec<Prefix>,
-    riot_tried: Option<Instant>,
+    config: Config,
+    game: bool,
+    gateways: net::Gateways,
+    /// The DNS server of the normal connection.
+    local_dns: Option<IpAddr>,
+    dns_up: bool,
+    stopped: bool,
+    pub status: Status,
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.clear();
-    }
+fn public(ip: IpAddr) -> bool {
+    rules::reserved(Prefix::host(ip)).is_none()
 }
 
-pub fn resolve(name: &str) -> Result<Vec<Ipv4Addr>, String> {
+pub fn resolve(name: &str) -> Result<Vec<IpAddr>, String> {
     let found = (name, 443).to_socket_addrs().map_err(|_| "Couldn't look this name up.".to_string())?;
-    let ips: Vec<_> = found
-        .filter_map(|a| match a.ip() {
-            IpAddr::V4(ip) if rules::reserved(Prefix::new(ip, 32)).is_none() => Some(ip),
-            _ => None,
-        })
-        .collect();
+    let ips: Vec<_> = found.map(|a| a.ip()).filter(|ip| public(*ip)).collect();
     if ips.is_empty() {
-        Err("No internet IPv4 address for this name.".into())
+        Err("This name has no internet address.".into())
     } else {
         Ok(ips)
     }
@@ -72,21 +88,7 @@ fn parse_list(text: &str) -> Vec<Prefix> {
         .collect()
 }
 
-/// Riot's announced networks (AS6507): fresh weekly, else the saved copy, else the bundled one.
-fn riot_prefixes() -> Vec<Prefix> {
-    let cache = system::data_dir().join("riot-prefixes.txt");
-    let fresh = cache.metadata().and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|a| a < Duration::from_secs(7 * 86400)));
-    if !fresh {
-        if let Some(list) = download_riot() {
-            let text: String = list.iter().map(|p| format!("{}/{}\n", p.ip(), p.len)).collect();
-            let _ = std::fs::write(&cache, text);
-            return list;
-        }
-    }
-    riot_saved()
-}
-
-/// The Riot networks last saved, without going online.
+/// The Riot networks last saved (or the bundled list), without going online.
 pub fn riot_saved() -> Vec<Prefix> {
     let saved = std::fs::read_to_string(system::data_dir().join("riot-prefixes.txt")).map(|s| parse_list(&s)).unwrap_or_default();
     if saved.is_empty() {
@@ -96,13 +98,27 @@ pub fn riot_saved() -> Vec<Prefix> {
     }
 }
 
+/// Riot's announced networks (AS6507): downloaded weekly, else the saved copy.
+pub fn riot_prefixes() -> Vec<Prefix> {
+    let cache = system::data_dir().join("riot-prefixes.txt");
+    let fresh = cache.metadata().and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|a| a < Duration::from_secs(7 * 86400)));
+    if !fresh {
+        if let Some(list) = download_riot() {
+            let text: String = list.iter().map(|p| format!("{}/{}\n", p.addr, p.len)).collect();
+            let _ = std::fs::write(&cache, text);
+            return list;
+        }
+    }
+    riot_saved()
+}
+
 fn download_riot() -> Option<Vec<Prefix>> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
     let mut answer = agent.get("https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS6507").call().ok()?;
     let json: serde_json::Value = answer.body_mut().read_json().ok()?;
-    let text: Vec<&str> = json["data"]["prefixes"].as_array()?.iter().filter_map(|p| p["prefix"].as_str()).filter(|p| !p.contains(':')).collect();
-    // Nothing broader than /12 is believable for Riot: a bad answer must not reroute half the internet.
-    let list: Vec<_> = parse_list(&text.join("\n")).into_iter().filter(|p| p.len >= 12).collect();
+    let text: Vec<&str> = json["data"]["prefixes"].as_array()?.iter().filter_map(|p| p["prefix"].as_str()).collect();
+    // Nothing very broad is believable for Riot: a bad answer must not reroute half the internet.
+    let list: Vec<_> = parse_list(&text.join("\n")).into_iter().filter(|p| p.len >= if p.is_v6() { 28 } else { 12 }).collect();
     (list.len() >= 5).then_some(list)
 }
 
@@ -114,8 +130,7 @@ impl Engine {
     /// Removes routes left behind by a copy that was killed.
     pub fn new() -> Self {
         let left: Vec<net::Route> = std::fs::read(journal()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let mut engine = Engine::default();
-        engine.installed = left;
+        let mut engine = Engine { installed: left.clone(), noted: left, ..Default::default() };
         engine.clear();
         engine
     }
@@ -123,55 +138,148 @@ impl Engine {
     pub fn clear(&mut self) {
         // Routes first: a route without its permit would block that destination.
         self.installed.retain(|r| net::delete(*r).is_err());
-        self.save_journal();
+        self.note(self.installed.clone());
         if self.installed.is_empty() {
             self.permits = None;
         }
     }
 
-    fn save_journal(&self) {
-        let _ = rules::save_json(&journal(), &self.installed);
+    /// Removes everything for good: lookups still in flight must not put routes back.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        self.clear();
     }
 
-    fn listed(&mut self, config: &Config, status: &mut Status) -> Vec<Prefix> {
+    fn note(&mut self, routes: Vec<net::Route>) {
+        if routes != self.noted && rules::save_json(&journal(), &routes).is_ok() {
+            self.noted = routes;
+        }
+    }
+
+    pub fn update(&mut self, config: Config, game: bool) {
+        (self.config, self.game) = (config, game);
+    }
+
+    pub fn set_riot(&mut self, list: Vec<Prefix>) {
+        self.riot = list;
+    }
+
+    pub fn set_dns_up(&mut self, up: bool) {
+        self.dns_up = up;
+    }
+
+    /// The rules in force right now.
+    fn active(&self) -> Vec<(String, Target)> {
+        let t = now();
+        if !self.config.running(t) {
+            return vec![];
+        }
+        self.config.profile().list().iter().filter(|r| r.active(t, self.game)).filter_map(|r| Some((r.target.clone(), parse_target(&r.target).ok()?))).collect()
+    }
+
+    /// Names due for a fresh lookup. The caller looks them up without holding the engine.
+    pub fn due(&mut self) -> Vec<String> {
+        let mut due = vec![];
+        for host in self.active().iter().flat_map(|(_, t)| t.hosts()) {
+            let name = self.names.entry(host.clone()).or_default();
+            if name.asked.is_none_or(|t| t.elapsed() >= RESOLVE_EVERY) {
+                name.asked = Some(Instant::now());
+                due.push(host);
+            }
+        }
+        due
+    }
+
+    /// Records a lookup. True when it brought an address that wasn't known.
+    pub fn record(&mut self, host: &str, found: Result<Vec<IpAddr>, String>) -> bool {
+        if self.names.len() >= MAX_NAMES && !self.names.contains_key(host) {
+            return false;
+        }
+        let name = self.names.entry(host.to_string()).or_default();
+        match found {
+            Ok(ips) => {
+                name.error = None;
+                let before = name.seen.len();
+                name.seen.extend(ips.into_iter().filter(|ip| public(*ip)).map(|ip| (ip, Instant::now())));
+                name.seen.len() > before
+            }
+            Err(e) => {
+                name.error = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Where lookups for `host` should go, if a rule in force covers it.
+    fn verdict(&self, host: &str) -> dns::Verdict {
+        if self.stopped || !self.active().iter().any(|(_, t)| t.covers(host)) {
+            return dns::Verdict::Refuse;
+        }
+        let (server, v6) = match self.config.profile().mode {
+            // Direct names are looked up on the normal connection, so sites pick servers near this PC.
+            Mode::ViaExit => (self.local_dns.unwrap_or(TAILSCALE_DNS.into()), self.gateways.direct6.is_some()),
+            Mode::Direct => (TAILSCALE_DNS.into(), self.gateways.exit6.is_some()),
+        };
+        dns::Verdict::Forward { upstream: SocketAddr::new(server, 53), no_v6: !v6 }
+    }
+
+    /// The namespaces Windows should send to our forwarder.
+    pub fn namespaces(&self) -> BTreeSet<String> {
+        if self.stopped || !self.config.dns || !self.dns_up || self.gateways.exit4.is_none() {
+            return BTreeSet::new();
+        }
+        let mut out = BTreeSet::new();
+        for (_, target) in self.active() {
+            if let Target::Domain { name, wildcard } = &target {
+                if *wildcard {
+                    out.insert(format!(".{name}"));
+                }
+                out.extend(target.hosts());
+            }
+        }
+        out
+    }
+
+    /// Brings Windows in line with the settings.
+    pub fn apply(&mut self) {
+        if self.stopped {
+            return;
+        }
+        // Before anything slower, so a busy network can't let them expire.
+        self.installed.iter().for_each(|r| net::renew(*r));
+        for name in self.names.values_mut() {
+            name.seen.retain(|_, at| at.elapsed() < REMEMBER);
+        }
+        let mut status = Status { game: self.game, exit_online: self.status.exit_online, warnings: self.status.warnings.clone(), dns_error: self.status.dns_error.clone(), ..Default::default() };
+        if let Err(e) = self.reconcile(&mut status) {
+            status.error = Some(e.to_string());
+        }
+        status.routes = self.installed.len();
+        self.status = status;
+    }
+
+    fn listed(&self, status: &mut Status) -> Vec<Prefix> {
         let mut all = vec![];
-        for rule in config.list().iter().filter(|r| r.on) {
+        let t = now();
+        if !self.config.running(t) {
+            return all;
+        }
+        for rule in self.config.profile().list().iter().filter(|r| r.on) {
             let mut found = RuleStatus::default();
+            if !rule.active(t, self.game) {
+                found.waiting = rule.auto;
+                status.rules.insert(rule.target.clone(), found);
+                continue;
+            }
             let prefixes = match parse_target(&rule.target) {
                 Ok(Target::Net(p)) => vec![p],
-                Ok(Target::League) => {
-                    if self.riot_tried.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
-                        self.riot = riot_prefixes();
-                        self.riot_tried = Some(Instant::now());
-                    }
-                    self.riot.clone()
-                }
-                Ok(Target::Domain(domain)) => {
-                    // Both spellings, since sites redirect between them.
-                    let other = domain.strip_prefix("www.").map_or_else(|| format!("www.{domain}"), String::from);
-                    let mut ips = vec![];
-                    for (i, host) in [domain, other].into_iter().enumerate() {
-                        let name = self.names.entry(host.clone()).or_default();
-                        if name.asked.is_none_or(|t| t.elapsed() >= RESOLVE_EVERY) {
-                            name.asked = Some(Instant::now());
-                            match resolve(&host) {
-                                Ok(now) => {
-                                    name.error = None;
-                                    name.seen.extend(now.into_iter().map(|ip| (ip, Instant::now())));
-                                }
-                                Err(e) => name.error = Some(e),
-                            }
-                        }
-                        name.seen.retain(|_, at| at.elapsed() < REMEMBER);
-                        if i == 0 {
-                            found.error = name.error.clone();
-                        }
-                        ips.extend(name.seen.keys().map(|ip| Prefix::new(*ip, 32)));
-                    }
+                Ok(Target::League) => self.riot.clone(),
+                Ok(target @ Target::Domain { .. }) => {
+                    let mut ips: Vec<_> = self.names.iter().filter(|(host, _)| target.covers(host)).flat_map(|(_, n)| n.seen.keys().map(|ip| Prefix::host(*ip))).collect();
                     ips.sort();
                     ips.dedup();
-                    if !ips.is_empty() {
-                        found.error = None;
+                    if ips.is_empty() {
+                        found.error = target.hosts().first().and_then(|h| self.names.get(h)).and_then(|n| n.error.clone());
                     }
                     ips
                 }
@@ -187,28 +295,30 @@ impl Engine {
         all
     }
 
-    /// Brings Windows in line with `config`.
-    pub fn apply(&mut self, config: &Config) -> Status {
-        let mut status = Status::default();
-        if let Err(e) = self.reconcile(config, &mut status) {
-            status.error = Some(e.to_string());
-        }
-        status.routes = self.installed.len();
-        status
-    }
+    fn reconcile(&mut self, status: &mut Status) -> std::io::Result<()> {
+        self.gateways = net::gateways()?;
+        let g = self.gateways;
+        self.local_dns = match g.direct4 {
+            Some(d) => net::adapter(d.luid)?.dns.into_iter().find(|ip| ip.is_ipv4()),
+            None => None,
+        };
+        status.exit_active = g.exit4.is_some();
+        let mut listed = self.listed(status);
+        let mode = self.config.profile().mode;
+        // The forwarder must reach the normal connection's DNS server.
+        let server = self.local_dns.filter(|_| mode == Mode::ViaExit && !self.namespaces().is_empty());
+        listed.extend(server.filter(|ip| public(*ip)).map(Prefix::host));
+        let reach = Reach { exit4: g.exit4.is_some(), exit6: g.exit6.is_some(), direct6: g.direct6.is_some() };
+        let mut plan = plan(mode, self.config.running(now()), reach, &listed);
+        plan.permits.extend(server.map(Prefix::host));
 
-    fn reconcile(&mut self, config: &Config, status: &mut Status) -> std::io::Result<()> {
-        // Before the name lookups, which can be slow when the network is.
-        self.installed.iter().for_each(|r| net::renew(*r));
-        let gateways = net::gateways()?;
-        status.exit_active = gateways.exit.is_some();
-        let listed = if config.on { self.listed(config, status) } else { vec![] };
-        let plan = plan(config, status.exit_active, &listed);
         let mut want = vec![];
         for (&prefix, &via) in &plan.routes {
-            let gateway = match via {
-                Via::Direct => gateways.direct,
-                Via::Exit => gateways.exit,
+            let gateway = match (via, prefix.is_v6()) {
+                (Via::Direct, false) => g.direct4,
+                (Via::Direct, true) => g.direct6,
+                (Via::Exit, false) => g.exit4,
+                (Via::Exit, true) => g.exit6,
             };
             let Some(via) = gateway else {
                 self.clear();
@@ -216,7 +326,7 @@ impl Engine {
             };
             want.push(net::Route { prefix, via });
         }
-        if want.is_empty() {
+        if want.is_empty() && plan.permits.is_empty() {
             self.clear();
             return Ok(());
         }
@@ -227,9 +337,10 @@ impl Engine {
         self.permits.as_mut().expect("opened above").set(&plan.permits)?;
 
         let present = net::existing(&self.installed)?;
+        let wanted: std::collections::HashSet<_> = want.iter().map(|r| (r.prefix, r.via.luid, r.via.hop)).collect();
         let mut keep = vec![];
         for (route, present) in std::mem::take(&mut self.installed).into_iter().zip(present) {
-            if !want.contains(&route) {
+            if !wanted.contains(&(route.prefix, route.via.luid, route.via.hop)) {
                 if net::delete(route).is_err() {
                     keep.push(route);
                 }
@@ -238,11 +349,14 @@ impl Engine {
             }
         }
         self.installed = keep;
-        let missing: Vec<_> = want.into_iter().filter(|w| !self.installed.contains(w)).collect();
-        // Noted before adding: if the process dies midway the next start still removes them.
-        let mut noted = self.installed.clone();
-        noted.extend(&missing);
-        rules::save_json(&journal(), &noted)?;
+        let have: std::collections::HashSet<_> = self.installed.iter().map(|r| (r.prefix, r.via.luid, r.via.hop)).collect();
+        let missing: Vec<_> = want.into_iter().filter(|r| !have.contains(&(r.prefix, r.via.luid, r.via.hop))).collect();
+        if !missing.is_empty() {
+            // Noted before adding: if the process dies midway the next start still removes them.
+            let mut noted = self.installed.clone();
+            noted.extend(&missing);
+            self.note(noted);
+        }
         let mut failed = None;
         for route in missing {
             match net::add(route) {
@@ -251,7 +365,223 @@ impl Engine {
                 Err(e) => failed = Some(e),
             }
         }
-        self.save_journal();
+        self.note(self.installed.clone());
         failed.map_or(Ok(()), Err)
+    }
+}
+
+pub type Shared = Arc<Mutex<Engine>>;
+
+pub fn lock(shared: &Shared) -> MutexGuard<'_, Engine> {
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct Names(Shared);
+
+impl dns::Router for Names {
+    fn verdict(&self, name: &str) -> dns::Verdict {
+        lock(&self.0).verdict(name)
+    }
+    fn learned(&self, name: &str, addresses: &[IpAddr]) {
+        let mut engine = lock(&self.0);
+        if engine.record(name, Ok(addresses.to_vec())) {
+            engine.apply();
+        }
+    }
+}
+
+/// What changed between two looks that is worth telling the user.
+pub fn news(before: &Status, after: &Status) -> Vec<String> {
+    let mut out = vec![];
+    if before.exit_active && !after.exit_active {
+        out.push("No exit node is selected any more: everything connects directly.".into());
+    }
+    if before.exit_online != Some(false) && after.exit_online == Some(false) {
+        out.push("The exit node isn't answering.".into());
+    }
+    if before.exit_online == Some(false) && after.exit_online == Some(true) {
+        out.push("The exit node is answering again.".into());
+    }
+    for (rule, state) in &after.rules {
+        let was = before.rules.get(rule);
+        if let Some(e) = &state.error {
+            if was.is_some_and(|w| w.error.is_none() && w.addresses > 0) {
+                out.push(format!("The rule {rule} stopped working. {e}"));
+            }
+        }
+    }
+    if after.error.is_some() && before.error != after.error {
+        out.push(format!("Waypoint has a problem: {}", after.error.as_deref().unwrap_or_default()));
+    }
+    out
+}
+
+/// The background loop. `wait` sleeps until the next look and returns false when it is time to stop;
+/// `looked` is called after every look with anything worth announcing.
+pub fn run(mut wait: impl FnMut(Duration) -> bool, mut looked: impl FnMut(Vec<String>)) {
+    struct Cleanup(Shared);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            lock(&self.0).stop();
+            let _ = system::set_name_rules(&BTreeSet::new());
+        }
+    }
+    let shared: Shared = Arc::new(Mutex::new(Engine::new()));
+    let _cleanup = Cleanup(shared.clone()); // also runs if this thread panics
+    let mut name_rules = BTreeSet::new();
+    let _ = system::set_name_rules(&name_rules); // leftovers of a copy that was killed
+    let dns = dns::serve(Arc::new(Names(shared.clone())));
+    {
+        let mut engine = lock(&shared);
+        engine.set_dns_up(dns.is_ok());
+        engine.status.dns_error = dns.err().map(|e| format!("Waypoint couldn't answer name lookups ({e}). Wildcard rules won't work."));
+        engine.set_riot(riot_saved());
+    }
+    let config_path = system::data_dir().join("config.json");
+    let status_path = system::data_dir().join("status.json");
+    let mut last = Status::default();
+    let mut riot_tried: Option<Instant> = None;
+    let mut exit: Option<system::ExitNode> = None;
+    let mut exit_checked: Option<Instant> = None;
+    let mut pinged: Option<Instant> = None;
+    let mut misses = 0;
+    loop {
+        let mut config = match Config::load(&config_path) {
+            Ok(c) => c,
+            Err(e) => {
+                lock(&shared).clear();
+                last = Status { error: Some(e), ..Default::default() };
+                let _ = rules::save_json(&status_path, &last);
+                looked(vec![]);
+                if !wait(Duration::from_secs(10)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        if config.expire(now()) {
+            let _ = rules::save_json(&config_path, &config);
+        }
+        let processes = system::processes();
+        let running = |name: &str| processes.iter().any(|p| p == name);
+        let game = running("leagueclient.exe") || running("league of legends.exe");
+        let uses_league = config.profile().list().iter().any(|r| r.on && r.target == rules::LEAGUE);
+        let waits_for_game = config.profile().list().iter().any(|r| r.on && r.auto);
+
+        if uses_league && riot_tried.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            riot_tried = Some(Instant::now());
+            let list = riot_prefixes();
+            lock(&shared).set_riot(list);
+        }
+        let due = {
+            let mut engine = lock(&shared);
+            engine.update(config.clone(), game);
+            let mut warnings = vec![];
+            if running("exitlag.exe") {
+                warnings.push("ExitLag is running. It reroutes game traffic too: if a game misbehaves, use one of the two.".to_string());
+            }
+            if let Some(d) = engine.gateways.direct4 {
+                if net::adapter_name(d.luid).starts_with("CloudflareWARP") {
+                    warnings.push("Cloudflare WARP is connected. \"Direct\" traffic goes through WARP while it is.".to_string());
+                }
+            }
+            engine.status.warnings = warnings;
+            engine.apply();
+            engine.due()
+        };
+        // Windows must know where to send these lookups before they are made.
+        let wanted = lock(&shared).namespaces();
+        if wanted != name_rules {
+            match system::set_name_rules(&wanted) {
+                Ok(()) => {
+                    name_rules = wanted;
+                    lock(&shared).status.dns_error = None;
+                }
+                Err(e) => lock(&shared).status.dns_error = Some(format!("Couldn't set the name lookup rules: {e}")),
+            }
+        }
+        for host in due {
+            let found = resolve(&host);
+            lock(&shared).record(&host, found);
+        }
+
+        if exit_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) && lock(&shared).status.exit_active {
+            exit_checked = Some(Instant::now());
+            exit = system::exit_node();
+        }
+        if pinged.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            pinged = Some(Instant::now());
+            let active = lock(&shared).status.exit_active;
+            let address = exit.as_ref().and_then(|e| e.address.parse::<Ipv4Addr>().ok()).filter(|_| active);
+            let online = address.map(|ip| {
+                misses = if probe::ping(ip, None, 1500).is_some() { 0 } else { misses + 1 };
+                misses < 3
+            });
+            lock(&shared).status.exit_online = online;
+        }
+
+        let status = {
+            let mut engine = lock(&shared);
+            engine.apply();
+            engine.status.clone()
+        };
+        let announce = if config.notify { news(&last, &status) } else { vec![] };
+        if status != last {
+            let _ = rules::save_json(&status_path, &status);
+            last = status;
+        }
+        looked(announce);
+        // Looking more often while waiting for the game costs one process list.
+        if !wait(Duration::from_secs(if waits_for_game { 5 } else { 10 })) {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(status_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announces_changes_once() {
+        let ok = Status { exit_active: true, exit_online: Some(true), rules: [("a.com".to_string(), RuleStatus { addresses: 1, ..Default::default() })].into(), ..Default::default() };
+        let mut bad = ok.clone();
+        bad.exit_online = Some(false);
+        bad.rules.insert("a.com".into(), RuleStatus { error: Some("Couldn't look this name up.".into()), ..Default::default() });
+        assert_eq!(news(&ok, &bad).len(), 2);
+        assert!(news(&bad, &bad).is_empty() && news(&Status::default(), &ok).is_empty());
+        assert_eq!(news(&bad, &ok), ["The exit node is answering again."]);
+    }
+
+    fn engine(mode: Mode, text: &str) -> Engine {
+        let mut config = Config::default();
+        config.profile_mut().mode = mode;
+        config.add(text, 0);
+        let mut e = Engine { dns_up: true, ..Default::default() };
+        e.update(config, false);
+        e.gateways.exit4 = Some(net::Gateway { luid: 1, hop: [100, 100, 100, 100].into() });
+        e.local_dns = Some([192, 168, 1, 1].into());
+        e
+    }
+
+    #[test]
+    fn only_listed_names_are_answered_and_routed() {
+        let mut e = engine(Mode::ViaExit, "a.com *.b.com");
+        assert!(matches!(e.verdict("c.com"), dns::Verdict::Refuse));
+        assert!(matches!(e.verdict("x.b.com"), dns::Verdict::Forward { upstream, no_v6: true } if upstream.to_string() == "192.168.1.1:53"));
+        assert_eq!(e.namespaces().into_iter().collect::<Vec<_>>(), [".b.com", "a.com", "b.com", "www.a.com"]);
+        assert_eq!(e.due(), ["a.com", "www.a.com", "b.com"]);
+        assert!(e.due().is_empty());
+        assert!(e.record("x.b.com", Ok(vec![[1, 2, 3, 4].into(), [192, 168, 0, 9].into()])));
+        assert!(!e.record("x.b.com", Ok(vec![[1, 2, 3, 4].into()])));
+        let mut status = Status::default();
+        assert_eq!(e.listed(&mut status), [Prefix::host([1, 2, 3, 4].into())]);
+        assert_eq!(status.rules["*.b.com"].addresses, 1);
+        // in "all direct" mode the listed names go through the exit node, looked up there
+        let d = engine(Mode::Direct, "a.com");
+        assert!(matches!(d.verdict("a.com"), dns::Verdict::Forward { upstream, .. } if upstream.ip() == IpAddr::from(TAILSCALE_DNS)));
+        e.config.dns = false;
+        assert!(e.namespaces().is_empty());
     }
 }

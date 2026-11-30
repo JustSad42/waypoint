@@ -1,11 +1,13 @@
 //! Small Windows chores: folders, single instance, signals between the two processes, startup task, Tailscale.
+use std::collections::BTreeSet;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenMutexW, SetEvent};
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_RESTORE};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const AGENT: &str = "Agent";
@@ -85,7 +87,7 @@ pub fn focus_window() {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Result<String, String> {
+pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program).args(args).creation_flags(NO_WINDOW).output().map_err(|e| format!("Couldn't run {program}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -94,7 +96,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn system32(tool: &str) -> String {
+pub fn system32(tool: &str) -> String {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     format!(r"{root}\System32\{tool}")
 }
@@ -103,8 +105,13 @@ fn powershell(script: &str) -> Result<String, String> {
     run(&system32(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
+/// The startup task and the name rules are labelled with this; a test copy uses its own label.
+fn tag() -> &'static str {
+    if std::env::var_os("WAYPOINT_DIR").is_some() { "WaypointTest" } else { "Waypoint" }
+}
+
 pub fn autostart_enabled() -> bool {
-    run(&system32("schtasks.exe"), &["/Query", "/TN", "Waypoint"]).is_ok()
+    run(&system32("schtasks.exe"), &["/Query", "/TN", tag()]).is_ok()
 }
 
 /// A logon task with highest rights starts the background process without a prompt.
@@ -113,16 +120,17 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         if !autostart_enabled() {
             return Ok(());
         }
-        return run(&system32("schtasks.exe"), &["/Delete", "/TN", "Waypoint", "/F"]).map(drop);
+        return run(&system32("schtasks.exe"), &["/Delete", "/TN", tag(), "/F"]).map(drop);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().replace('\'', "''");
     powershell(&format!(
         "$ErrorActionPreference='Stop'; $me=[Security.Principal.WindowsIdentity]::GetCurrent().Name; \
-         Register-ScheduledTask -TaskName Waypoint -Force \
+         Register-ScheduledTask -TaskName {task} -Force \
          -Action (New-ScheduledTaskAction -Execute '{exe}' -Argument '--agent') \
          -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) \
          -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Highest) \
-         -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0)"
+         -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0)",
+        task = tag()
     ))
     .map(drop)
 }
@@ -154,4 +162,50 @@ pub fn exit_node() -> Option<ExitNode> {
 
 pub fn use_exit_node(address: &str) -> Result<(), String> {
     tailscale(&["set", &format!("--exit-node={address}"), "--exit-node-allow-lan-access=true"]).map(drop)
+}
+
+/// The file names of the running programs, lower case.
+pub fn processes() -> Vec<String> {
+    let mut found = vec![];
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            found.push(String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase());
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snapshot);
+    }
+    found
+}
+
+/// Tells Windows to send lookups for `namespaces` to Waypoint, replacing what it was told before. If Waypoint
+/// isn't answering, Windows falls back to Tailscale's own DNS server.
+pub fn set_name_rules(namespaces: &BTreeSet<String>) -> Result<(), String> {
+    let tag = tag();
+    // Only characters a host name can hold ever reach the script.
+    let list: Vec<String> = namespaces
+        .iter()
+        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .map(|n| format!("'{n}'"))
+        .collect();
+    let mut script = format!("$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | Where-Object Comment -eq '{tag}' | Remove-DnsClientNrptRule -Force; ");
+    if !list.is_empty() {
+        script += &format!("Add-DnsClientNrptRule -Namespace {} -NameServers '{}','100.100.100.100' -Comment '{tag}'; ", list.join(","), crate::dns::LISTEN);
+    }
+    script += "Clear-DnsClientCache";
+    powershell(&script).map(drop)
+}
+
+/// False when the user switched animations off in Windows.
+pub fn animations_wanted() -> bool {
+    let mut on: i32 = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+    on != 0
 }
