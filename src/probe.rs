@@ -145,7 +145,7 @@ pub fn compare(input: &str) -> Result<Comparison, String> {
             let (url, host, port) = link(input)?;
             (host.clone(), public_v4(&host)?, Some((url, host, port)))
         }
-        Target::League => return Err("Riot's servers ignore tests from outside. In a game, Ctrl+F shows your ping: compare with the rule on and off.".into()),
+        Target::Preset(_) => return Err("Riot's servers ignore tests from outside. In a game, Ctrl+F shows your ping: compare with the rule on and off.".into()),
     };
     let _open = permit(&[ip])?;
     let measure = |source: Ipv4Addr| match &web {
@@ -154,6 +154,33 @@ pub fn compare(input: &str) -> Result<Comparison, String> {
     };
     let exit = paths.exit.map_or_else(|| Measure::failed("No exit node selected"), measure);
     Ok(Comparison { label, direct: measure(direct), exit })
+}
+
+const SPEED_HOST: &str = "speed.cloudflare.com";
+
+/// Download speed in megabits a second, over each path in turn. Uses up to 25 MB on each.
+pub fn speed() -> Result<(Option<f64>, Option<f64>), String> {
+    let paths = paths()?;
+    let direct = paths.direct.ok_or("No normal internet connection was found.")?;
+    let ip = public_v4(SPEED_HOST)?;
+    let _open = permit(&[ip])?;
+    let url = format!("https://{SPEED_HOST}/__down?bytes=25000000");
+    let measure = |source: Ipv4Addr| {
+        let (source, pin) = (source.to_string(), format!("{SPEED_HOST}:443:{ip}"));
+        // A slow line is cut off after 12 s, which curl calls a failure although the speed is known.
+        let args = ["-q", "-s", "-o", "NUL", "--max-time", "12", "-A", BROWSER, "-w", "%{http_code} %{speed_download}", "--interface", &source, "--resolve", &pin, "--url", &url];
+        read_speed(&system::output(&system::system32("curl.exe"), &args)?)
+    };
+    // one after the other, so they don't compete
+    let first = measure(direct);
+    Ok((first, paths.exit.and_then(measure)))
+}
+
+fn read_speed(out: &str) -> Option<f64> {
+    let mut words = out.split_whitespace();
+    let status: u16 = words.next()?.parse().ok()?;
+    let bytes: f64 = words.next()?.replace(',', ".").parse().ok()?;
+    (status == 200 && bytes > 0.0).then_some(bytes * 8.0 / 1e6)
 }
 
 /// Separates the page from what curl reports about it.
@@ -261,6 +288,7 @@ mod tests {
         assert!(link("file://example.com/x").is_err() && link("https://127.0.0.1/").is_err() && link("-K evil").is_err());
         assert_eq!(read_page("<p>hi</p>\nWAYPOINT-REPORT 301 https://a.com/b"), Some(("<p>hi</p>", 301, Some("https://a.com/b"))));
         assert_eq!(read_page("body\nWAYPOINT-REPORT 200 "), Some(("body", 200, None)));
+        assert_eq!((read_speed("200 12500000"), read_speed("403 99"), read_speed("000 0")), (Some(100.0), None, None));
         let ok = read_result("403 0.045123");
         assert_eq!((ok.status, ok.ms, ok.works()), (Some(403), Some(45), false));
         assert!(read_result("000 0.000000").problem.is_some());

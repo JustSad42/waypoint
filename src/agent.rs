@@ -266,9 +266,33 @@ impl Drop for Ended {
     }
 }
 
+/// Waits for the background process and starts it again if it ends any way but being asked to.
+/// Costs nothing while it waits.
+pub fn watch(mut pid: u32) {
+    if !system::claim(system::WATCH) {
+        return;
+    }
+    let mut restarts: Vec<std::time::Instant> = vec![];
+    while system::wait_for_crash(pid) {
+        restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
+        if restarts.len() >= 3 {
+            break; // something is badly wrong: stop trying
+        }
+        restarts.push(std::time::Instant::now());
+        std::thread::sleep(Duration::from_secs(2));
+        match system::start_self("--agent") {
+            Ok(started) => pid = started,
+            Err(_) => break,
+        }
+    }
+}
+
 pub fn run() {
     if !system::claim(system::AGENT) {
         return;
+    }
+    if !system::is_claimed(system::WATCH) {
+        let _ = system::start(&["--watch", &std::process::id().to_string()]);
     }
     let _ = std::fs::create_dir_all(system::data_dir());
     let window = create_window() as usize;
@@ -299,5 +323,7 @@ pub fn run() {
         }
     }
     system::signal("Quit");
-    let _ = worker.join();
+    if worker.join().is_err() {
+        std::process::exit(1); // the engine crashed: have the watcher start again
+    }
 }

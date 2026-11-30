@@ -1,6 +1,6 @@
 [package]
 name = "waypoint"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Choose which sites and addresses use your Tailscale exit node"
 
@@ -9,6 +9,7 @@ app-update = { git = "https://github.com/JustSad42/app-update", tag = "v1.0.0" }
 gpui-kit = "=0.11.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 
 [dependencies.windows-sys]
@@ -21,6 +22,10 @@ features = [
   "Win32_Networking_WinSock",
   "Win32_Graphics_Gdi",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Services",
+  "Win32_System_SystemInformation",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_LibraryLoader",

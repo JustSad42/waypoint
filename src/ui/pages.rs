@@ -2,7 +2,7 @@
 use super::widgets::*;
 use super::{App, Job, Page};
 use crate::probe::Comparison;
-use crate::rules::{parse_target, Mode, Rule, Target, LEAGUE};
+use crate::rules::{self, parse_target, Mode, Rule, Target, LEAGUE, PRESETS};
 use crate::{engine, system};
 use gpui_kit::assets::IconName as Ico;
 use gpui_kit::component::{
@@ -16,14 +16,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App as Cx, *};
 
-const PAGES: [(Page, &str, &str, Ico); 4] = [
+const PAGES: [(Page, &str, &str, Ico); 6] = [
     (Page::Home, "nav-home", "Home", Ico::House),
     (Page::Rules, "nav-rules", "Rules", Ico::Route),
+    (Page::Programs, "nav-programs", "Programs", Ico::AppWindow),
+    (Page::Activity, "nav-activity", "Activity", Ico::Activity),
     (Page::Test, "nav-test", "Test", Ico::Gauge),
     (Page::Settings, "nav-settings", "Settings", Ico::Settings),
 ];
 
-fn minutes_left(until: u64) -> u64 {
+pub(super) fn minutes_left(until: u64) -> u64 {
     until.saturating_sub(engine::now()).div_ceil(60)
 }
 
@@ -32,6 +34,8 @@ impl App {
         let (page, id) = match self.page {
             Page::Home => (self.home(cx), "page-home"),
             Page::Rules => (self.rules(cx), "page-rules"),
+            Page::Programs => (self.programs(cx), "page-programs"),
+            Page::Activity => (self.activity(cx), "page-activity"),
             Page::Test => (self.testing(cx), "page-test"),
             Page::Settings => (self.settings(cx), "page-settings"),
         };
@@ -246,7 +250,7 @@ impl App {
         let stat = |id: &'static str, glyph: Ico, label: &'static str, value: String, color: Hsla, cx: &Cx| {
             hover_card(id, cx).flex_1().min_w_0().gap_2().child(tile(glyph, color)).child(muted(label, cx)).child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(value))
         };
-        let on_rules = self.config.profile().list().iter().filter(|r| r.active(now, self.status.game)).count();
+        let on_rules = self.config.profile().list().iter().filter(|r| r.active(now, self.status.game)).count() + self.status.apps_routed;
         let (node, node_color) = match (self.status.exit_active, self.status.exit_online) {
             (false, _) => ("Not selected".to_string(), warning),
             (true, Some(false)) => ("Not answering".into(), danger),
@@ -278,7 +282,10 @@ impl App {
         if self.status.exit_online == Some(false) {
             alerts.push((danger, "The exit node isn't answering. Pause Waypoint or pick another exit node in Tailscale.".into(), None));
         }
-        alerts.extend(self.status.error.iter().chain(&self.status.dns_error).map(|e| (danger, e.clone(), None)));
+        alerts.extend(self.status.error.iter().chain(&self.status.dns_error).chain(&self.status.apps_error).map(|e| (danger, e.clone(), None)));
+        if self.status.exit_slow {
+            alerts.push((warning, "The exit node is much slower than usual right now.".into(), None));
+        }
         alerts.extend(self.status.warnings.iter().map(|w| (warning, w.clone(), None)));
         let alerts: Vec<_> = alerts
             .into_iter()
@@ -296,7 +303,7 @@ impl App {
             })
             .collect();
 
-        v_flex().gap_4().child(hero).children(alerts).child(modes).child(stats)
+        v_flex().gap_4().child(hero).children(alerts).child(modes).child(stats).child(h_flex().gap_3().items_stretch().child(self.latency_card(cx)).child(self.usage_card(cx)))
     }
 
     // ---- Rules
@@ -334,6 +341,16 @@ impl App {
         let league = self.config.profile().list().iter().find(|r| r.target == LEAGUE).cloned().unwrap_or_else(|| Rule::new(LEAGUE, false));
         let others: Vec<_> = self.config.profile().list().iter().filter(|r| r.target != LEAGUE).cloned().collect();
         let empty = others.is_empty();
+        let presets: Vec<_> = PRESETS
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.id != LEAGUE && !others.iter().any(|r| r.target == p.id))
+            .map(|(i, p)| {
+                Button::new(("preset", i)).small().outline().icon(icon(Ico::Plus)).label(p.name).accessibility_label(format!("Add {}: {}", p.name, p.covers)).tooltip(p.covers).on_click(cx.listener(move |this, _, _, cx| {
+                    this.add_text(p.id, 0, cx);
+                }))
+            })
+            .collect();
         let mut rows = vec![self.rule_row(0, league, cx)];
         rows.extend(others.into_iter().enumerate().map(|(i, r)| self.rule_row(i + 1, r, cx)));
 
@@ -341,6 +358,7 @@ impl App {
             .gap_4()
             .child(heading(title, sub, cx))
             .child(add)
+            .when(!presets.is_empty(), |d| d.child(h_flex().gap_2().flex_wrap().child(muted("Ready-made:", cx)).children(presets)))
             .children(rows)
             .when(empty, |d| d.child(h_flex().justify_center().py_3().child(muted("Websites and addresses you add appear here.", cx))))
             .child(self.finder(cx))
@@ -352,9 +370,10 @@ impl App {
         let color = if self.config.profile().mode == Mode::ViaExit { accent } else { violet() };
         let target = rule.target.clone();
         let league = target == LEAGUE;
+        let preset = rules::preset(&target);
         let parsed = parse_target(&target);
         let (glyph, title) = match &parsed {
-            Ok(Target::League) => (Ico::Gamepad2, "League of Legends".to_string()),
+            Ok(Target::Preset(p)) => (Ico::Gamepad2, p.name.to_string()),
             Ok(Target::Domain { wildcard: true, .. }) => (Ico::Layers, target.clone()),
             Ok(Target::Domain { .. }) => (Ico::Globe, target.clone()),
             _ => (Ico::Network, target.clone()),
@@ -375,6 +394,7 @@ impl App {
             Some(s) if rule.on && s.error.is_some() => s.error.clone().unwrap_or_default(),
             Some(s) if rule.on && s.addresses > 0 => format!("{} address range{}", s.addresses, if s.addresses == 1 { "" } else { "s" }),
             _ if league => "Game servers (Riot's network). Ctrl+F in a game shows your ping.".into(),
+            _ if preset.is_some() => preset.map_or("", |p| p.covers).into(),
             _ => match parsed {
                 Ok(Target::Domain { wildcard: true, .. }) => "Every subdomain".into(),
                 Ok(Target::Domain { .. }) => "Website".into(),
@@ -390,9 +410,11 @@ impl App {
         let busy = matches!(self.rule_tests.get(&target), Some(Job::Running));
         let buttons = h_flex()
             .gap_1()
-            .when(!league, |row| {
+            .when(preset.is_none(), |row| {
                 row.child(Button::new(("rule-test", i)).small().ghost().icon(icon(Ico::Gauge)).label("Test").accessibility_label(format!("Test {title}")).disabled(busy).on_click(cx.listener(move |this, _, _, cx| this.test_rule(test.clone(), cx))))
-                .child(Button::new(("rule-hour", i)).small().ghost().icon(icon(Ico::Timer)).accessibility_label(format!("Turn {title} on for 1 hour")).tooltip("On for 1 hour").on_click(cx.listener(move |this, _, _, cx| {
+            })
+            .when(!league, |row| {
+                row.child(Button::new(("rule-hour", i)).small().ghost().icon(icon(Ico::Timer)).accessibility_label(format!("Turn {title} on for 1 hour")).tooltip("On for 1 hour").on_click(cx.listener(move |this, _, _, cx| {
                     let until = engine::now() + 3600;
                     this.set_rule(&timer, cx, |r| (r.on, r.until) = (true, until));
                 })))
@@ -523,9 +545,18 @@ impl App {
                             .child(div().flex_1().min_w_0().child(Input::new(&self.test).large()))
                             .child(Button::new("compare").primary().large().icon(icon(Ico::Gauge)).label("Test").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.run_test(cx)))),
                     )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(Button::new("why").outline().icon(icon(Ico::Stethoscope)).label("Why isn't this working?").disabled(matches!(self.diagnosis, Job::Running)).on_click(cx.listener(|this, _, _, cx| this.run_diagnosis(cx))))
+                            .child(Button::new("speed").outline().icon(icon(Ico::Download)).label("Download speed test").accessibility_label("Download speed test, uses up to 50 megabytes").tooltip("Uses up to 50 MB").disabled(matches!(self.speed, Job::Running)).on_click(cx.listener(|this, _, _, cx| this.run_speed(cx)))),
+                    )
                     .child(result)
                     .children(now.map(|n| muted(n, cx))),
             )
+            .children(self.diagnosis_card(cx))
+            .children(self.speed_card(cx))
             .child(muted("League's game servers ignore tests from outside. In a game, press Ctrl+F to see your ping, with the League rule on and then off.", cx))
     }
 
@@ -605,7 +636,7 @@ impl App {
         let about = card(cx)
             .child(section("About"))
             .child(line(format!("Version {}", env!("CARGO_PKG_VERSION")), self.update_text.clone(), update, cx))
-            .child(muted("Keyboard: Tab moves, Space or Enter presses, Ctrl+1 to 4 switch pages, Ctrl+Z undoes.", cx))
+            .child(muted("Keyboard: Tab moves, Space or Enter presses, Ctrl+1 to 6 switch pages, Ctrl+Z undoes.", cx))
             .child(Button::new("quit").outline().icon(icon(Ico::PowerOff)).label("Quit Waypoint (removes its routes)").on_click(|_, _, cx| {
                 system::signal("Quit");
                 cx.quit();

@@ -15,8 +15,9 @@ macro_rules! used_icons {
     };
 }
 used_icons![
-    Check, CircleCheck, Download, Gamepad2, Gauge, Globe, House, Images, Layers, Network, Pause, Play, Plus, Power, PowerOff, Route, ScanSearch,
-    Server, Settings, ShieldCheck, Split, Timer, Trash, TriangleAlert, Undo2, Upload, Waypoints, X, Zap,
+    Activity, AppWindow, Check, CircleCheck, CircleX, Download, FolderOpen, Gamepad2, Gauge, Globe, House, Images, Info, Layers, Network, Pause, Play, Plus,
+    Power, PowerOff, RefreshCw, Route, ScanSearch, Server, Settings, ShieldCheck, Split, Stethoscope, Timer, Trash, TriangleAlert, Undo2, Upload,
+    Waypoints, X, Zap,
 ];
 
 /// Our icons, then the ones the kit's own controls draw.
@@ -148,7 +149,7 @@ mod tests {
 
     #[test]
     fn every_icon_used_is_embedded() {
-        for source in [include_str!("pages.rs"), include_str!("widgets.rs"), include_str!("mod.rs")] {
+        for source in [include_str!("pages.rs"), include_str!("widgets.rs"), include_str!("mod.rs"), include_str!("programs.rs"), include_str!("activity.rs")] {
             for after in source.split("Ico::").skip(1) {
                 let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
                 assert!(name.is_empty() || super::LISTED.contains(&name.as_str()), "{name} isn't embedded");

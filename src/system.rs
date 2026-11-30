@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWind
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const AGENT: &str = "Agent";
 pub const WINDOW: &str = "Window";
+pub const WATCH: &str = "Watch";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -73,8 +74,30 @@ pub fn elevate(args: &[String]) {
     unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), 1) };
 }
 
-pub fn start_self(arg: &str) -> std::io::Result<()> {
-    Command::new(std::env::current_exe()?).arg(arg).creation_flags(NO_WINDOW).spawn().map(drop)
+/// Starts this program again; returns the new process's number.
+pub fn start(args: &[&str]) -> std::io::Result<u32> {
+    Command::new(std::env::current_exe()?).args(args).creation_flags(NO_WINDOW).spawn().map(|c| c.id())
+}
+
+pub fn start_self(arg: &str) -> std::io::Result<u32> {
+    start(&[arg])
+}
+
+/// Sleeps until process `pid` ends. True when it did not end cleanly (exit code 0).
+pub fn wait_for_crash(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        WaitForSingleObject(handle, INFINITE);
+        let mut code = 0;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        ok && code != 0
+    }
 }
 
 pub fn focus_window() {
@@ -101,7 +124,7 @@ pub fn system32(tool: &str) -> String {
     format!(r"{root}\System32\{tool}")
 }
 
-fn powershell(script: &str) -> Result<String, String> {
+pub fn powershell(script: &str) -> Result<String, String> {
     run(&system32(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
@@ -166,6 +189,15 @@ pub fn use_exit_node(address: &str) -> Result<(), String> {
 
 /// The file names of the running programs, lower case.
 pub fn processes() -> Vec<String> {
+    snapshot().into_iter().map(|p| p.2).collect()
+}
+
+/// Every running program's number and its parent's.
+pub fn process_tree() -> Vec<(u32, u32)> {
+    snapshot().into_iter().map(|p| (p.0, p.1)).collect()
+}
+
+fn snapshot() -> Vec<(u32, u32, String)> {
     let mut found = vec![];
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -177,7 +209,7 @@ pub fn processes() -> Vec<String> {
         let mut more = Process32FirstW(snapshot, &mut entry);
         while more != 0 {
             let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-            found.push(String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase());
+            found.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase()));
             more = Process32NextW(snapshot, &mut entry);
         }
         windows_sys::Win32::Foundation::CloseHandle(snapshot);
@@ -203,9 +235,63 @@ pub fn set_name_rules(namespaces: &BTreeSet<String>) -> Result<(), String> {
     powershell(&script).map(drop)
 }
 
+/// What a program printed, whether or not it succeeded.
+pub fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).creation_flags(NO_WINDOW).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A running program's full path; empty when Windows won't say.
+pub fn process_path(pid: u32) -> String {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        if ok { String::from_utf16_lossy(&buffer[..length as usize]) } else { String::new() }
+    }
+}
+
+/// The programs League of Legends is made of, from the list the Riot client keeps.
+pub fn league_programs() -> Vec<String> {
+    let data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let json = std::fs::read_to_string(format!(r"{data}\Riot Games\RiotClientInstalls.json")).unwrap_or_default();
+    league_candidates(&json).into_iter().filter(|p| std::path::Path::new(p).is_file()).collect()
+}
+
+fn league_candidates(json: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let slashes = |p: &str| p.replace('/', "\\");
+    let mut out: Vec<String> = v["rc_default"].as_str().map(slashes).into_iter().collect();
+    for folder in v["associated_client"].as_object().into_iter().flatten().map(|f| slashes(f.0)).filter(|f| f.to_ascii_lowercase().contains("league")) {
+        let folder = folder.trim_end_matches('\\');
+        out.push(format!(r"{folder}\LeagueClient.exe"));
+        out.push(format!(r"{folder}\Game\League of Legends.exe"));
+    }
+    out
+}
+
 /// False when the user switched animations off in Windows.
 pub fn animations_wanted() -> bool {
     let mut on: i32 = 1;
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
     on != 0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_league_in_the_riot_list() {
+        let json = r#"{"rc_default":"C:/Riot Games/Riot Client/RiotClientServices.exe","associated_client":{"C:/Riot Games/League of Legends/":"x","C:/Riot Games/VALORANT/live/":"x"}}"#;
+        assert_eq!(
+            super::league_candidates(json),
+            [r"C:\Riot Games\Riot Client\RiotClientServices.exe", r"C:\Riot Games\League of Legends\LeagueClient.exe", r"C:\Riot Games\League of Legends\Game\League of Legends.exe"]
+        );
+        assert!(super::league_candidates("nonsense").is_empty());
+    }
 }

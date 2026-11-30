@@ -5,6 +5,60 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 pub const LEAGUE: &str = "preset:league";
+
+/// A service whose own network can be listed: everything its autonomous system announces.
+#[derive(Debug, PartialEq)]
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub asn: u32,
+    pub covers: &'static str,
+}
+
+pub const PRESETS: [Preset; 4] = [
+    Preset { id: LEAGUE, name: "League of Legends", asn: 6507, covers: "Game servers (Riot's network)" },
+    Preset { id: "preset:steam", name: "Steam", asn: 32590, covers: "Valve's network: store, matchmaking, Valve games" },
+    Preset { id: "preset:blizzard", name: "Battle.net", asn: 57976, covers: "Blizzard's network" },
+    Preset { id: "preset:roblox", name: "Roblox", asn: 22697, covers: "Roblox's network" },
+];
+
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.id == id)
+}
+
+/// Programs that must never be pulled out of Tailscale: it, the system's shared services, and ourselves.
+const NEVER: [&str; 6] = ["tailscaled.exe", "tailscale.exe", "tailscale-ipn.exe", "svchost.exe", "services.exe", "waypoint.exe"];
+const MAX_APPS: usize = 100;
+
+/// A program chosen to skip the exit node, by its full path.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AppRule {
+    pub path: String,
+    pub on: bool,
+}
+
+impl AppRule {
+    /// The file name without `.exe`.
+    pub fn name(&self) -> &str {
+        let file = self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path);
+        file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+    }
+}
+
+/// A full path to a program on a local drive that may skip the exit node.
+pub fn check_app(path: &str) -> Result<String, String> {
+    let path = path.trim().trim_matches('"').replace('/', "\\");
+    let mut chars = path.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':') && chars.next() == Some('\\');
+    let file = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+    if !drive || path.len() > 520 || path.chars().any(char::is_control) || !file.ends_with(".exe") {
+        Err("Choose a program (.exe) on this PC.".into())
+    } else if NEVER.contains(&file.as_str()) {
+        Err(format!("{file} can't skip the exit node: Tailscale or Windows depends on it."))
+    } else {
+        Ok(path)
+    }
+}
 const MAX_RULES: usize = 500;
 const MAX_PROFILES: usize = 20;
 
@@ -91,7 +145,7 @@ pub enum Target {
     Net(Prefix),
     /// `wildcard` also covers every subdomain.
     Domain { name: String, wildcard: bool },
-    League,
+    Preset(&'static Preset),
 }
 
 impl Target {
@@ -101,7 +155,7 @@ impl Target {
             Target::Net(p) => p.to_string(),
             Target::Domain { name, wildcard: true } => format!("*.{name}"),
             Target::Domain { name, .. } => name.clone(),
-            Target::League => LEAGUE.into(),
+            Target::Preset(p) => p.id.into(),
         }
     }
     /// Whether a looked-up name belongs to this rule.
@@ -143,8 +197,8 @@ fn url_host(rest: &str) -> &str {
 /// Accepts a link, a domain (also `*.example.com`), an IPv4 or IPv6 address, or a range.
 pub fn parse_target(input: &str) -> Result<Target, String> {
     let s = input.trim();
-    if s == LEAGUE {
-        return Ok(Target::League);
+    if let Some(p) = preset(s) {
+        return Ok(Target::Preset(p));
     }
     let (net, range) = match s.split_once("://") {
         // A link: only its host matters, never a range.
@@ -231,11 +285,13 @@ pub struct Profile {
     pub direct: Vec<Rule>,
     /// Used in `Direct` mode: these go through the exit node.
     pub exit: Vec<Rule>,
+    /// Used in `ViaExit` mode: these programs go direct, when per-program routing is on.
+    pub apps: Vec<AppRule>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: "Default".into(), mode: Mode::ViaExit, direct: vec![Rule::new(LEAGUE, false)], exit: vec![] }
+        Profile { name: "Default".into(), mode: Mode::ViaExit, direct: vec![Rule::new(LEAGUE, false)], exit: vec![], apps: vec![] }
     }
 }
 
@@ -261,6 +317,8 @@ pub struct Config {
     pub tray: bool,
     /// Waypoint answers lookups for listed names itself.
     pub dns: bool,
+    /// Per-program routing, which loads a driver. Off unless the user asks.
+    pub apps_on: bool,
     pub notify: bool,
     /// Ctrl+Alt+W switches to the next profile.
     pub hotkey: bool,
@@ -279,7 +337,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { on: true, tray: true, dns: true, notify: true, hotkey: true, paused_until: 0, active: 0, profiles: vec![Profile::default()], mode: None, direct: None, exit: None }
+        Config { on: true, tray: true, dns: true, apps_on: false, notify: true, hotkey: true, paused_until: 0, active: 0, profiles: vec![Profile::default()], mode: None, direct: None, exit: None }
     }
 }
 
@@ -291,7 +349,7 @@ impl Config {
         let (mode, direct, exit) = (c.mode.take(), c.direct.take(), c.exit.take());
         if !has_profiles {
             let base = Profile::default();
-            c.profiles = vec![Profile { mode: mode.unwrap_or_default(), direct: direct.unwrap_or(base.direct), exit: exit.unwrap_or_default(), name: base.name }];
+            c.profiles = vec![Profile { mode: mode.unwrap_or_default(), direct: direct.unwrap_or(base.direct), exit: exit.unwrap_or_default(), apps: vec![], name: base.name }];
         }
         c.active = c.active.min(c.profiles.len() - 1);
         Ok(c)
@@ -365,6 +423,18 @@ impl Config {
         (added, errors)
     }
 
+    /// Adds a program to the current profile, or switches it on again.
+    pub fn add_app(&mut self, path: &str) -> Result<(), String> {
+        let path = check_app(path)?;
+        let apps = &mut self.profile_mut().apps;
+        match apps.iter().position(|a| a.path.eq_ignore_ascii_case(&path)) {
+            Some(i) => apps[i].on = true,
+            None if apps.len() >= MAX_APPS => return Err(format!("At most {MAX_APPS} programs.")),
+            None => apps.push(AppRule { path, on: true }),
+        }
+        Ok(())
+    }
+
     /// A new profile starting as a copy of the current one.
     pub fn add_profile(&mut self, name: &str) -> Result<(), String> {
         let name = clean_name(name).ok_or("Give the profile a name.")?;
@@ -410,6 +480,10 @@ impl Config {
                 list.truncate(MAX_RULES);
                 dropped += before - list.len();
             }
+            let before = p.apps.len();
+            p.apps.retain_mut(|a| check_app(&a.path).map(|path| a.path = path).is_ok());
+            p.apps.truncate(MAX_APPS);
+            dropped += before - p.apps.len();
         }
         self.active = incoming.active.min(incoming.profiles.len() - 1);
         self.profiles = incoming.profiles;
@@ -597,6 +671,28 @@ mod tests {
             assert!(c.import(bad).is_err(), "{bad}");
         }
         assert_eq!(c, before);
+    }
+
+    #[test]
+    fn only_sensible_programs_can_skip_the_exit_node() {
+        let mut c = Config::default();
+        c.add_app(r#""C:/Games/League of Legends/Game/League of Legends.exe""#).unwrap();
+        c.add_app(r"c:\games\league of legends\game\LEAGUE OF LEGENDS.EXE").unwrap();
+        assert_eq!((c.profile().apps.len(), c.profile().apps[0].name()), (1, "League of Legends"));
+        for bad in [r"C:\Windows\System32\svchost.exe", r"C:\Program Files\Tailscale\tailscaled.exe", r"\\server\share\a.exe", "a.exe", r"C:\a.txt", ""] {
+            assert!(c.add_app(bad).is_err(), "{bad}");
+        }
+        let file = r#"{"profiles":[{"apps":[{"path":"C:\\ok.exe","on":true},{"path":"calc","on":true}]}]}"#;
+        assert_eq!(c.import(file), Ok(1));
+        assert_eq!(c.profile().apps.len(), 1);
+    }
+
+    #[test]
+    fn presets_are_targets() {
+        for p in &PRESETS {
+            assert_eq!(parse_target(p.id), Ok(Target::Preset(p)));
+        }
+        assert!(parse_target("preset:nothing").is_err());
     }
 
     #[test]

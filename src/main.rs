@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod agent;
+mod diagnose;
 mod dns;
 mod engine;
 mod net;
 mod probe;
 mod rules;
+mod split;
 mod system;
 mod ui;
 mod wfp;
@@ -29,6 +32,7 @@ fn main() {
     }
     match args.first().map(String::as_str) {
         Some("--agent") => agent::run(),
+        Some("--watch") => agent::watch(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)),
         Some("--quit") => quit_agent(),
         Some("--setup") => drop(system::set_autostart(true)),
         Some("--remove") => {
@@ -36,6 +40,7 @@ fn main() {
             let _ = system::set_autostart(false);
             // in case a copy was killed and left its lookup rules behind
             let _ = system::set_name_rules(&Default::default());
+            split::remove();
         }
         _ => {
             if !system::is_claimed(system::AGENT) {

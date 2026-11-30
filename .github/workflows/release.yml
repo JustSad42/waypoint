@@ -23,6 +23,9 @@ jobs:
           "VERSION=$ver" >> $env:GITHUB_ENV
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      - name: Fetch the signed driver
+        shell: pwsh
+        run: .\driver-fetch.ps1
       - name: Build installer
         shell: pwsh
         run: |

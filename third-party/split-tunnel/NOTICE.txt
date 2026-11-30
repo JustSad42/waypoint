@@ -1,0 +1,10 @@
+Waypoint's optional per-program routing uses the Mullvad split tunnel driver, version 1.3.0.0,
+Copyright (C) Mullvad VPN AB, used under the Mozilla Public License 2.0 (LICENSE-MPL-2.0.txt).
+Waypoint ships Mullvad's signed build unchanged.
+
+Source:  https://github.com/mullvad/win-split-tunnel/tree/v1.3.0.0
+Binary:  https://github.com/mullvad/mullvadvpn-app-binaries
+         commit 5b6f46cde692acb77ee74b37b9fd3f1678c45a52,
+         x86_64-pc-windows-msvc/split-tunnel/mullvad-split-tunnel.sys
+
+Waypoint is not made or endorsed by Mullvad.

@@ -1,7 +1,7 @@
 //! The Windows routing table and network adapters.
 use crate::rules::Prefix;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{io, mem::zeroed, ptr::null};
 use windows_sys::Win32::NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_NETMGMT, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET};
@@ -86,6 +86,12 @@ pub fn adapter_name(luid: u64) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)])
 }
 
+pub fn tailscale_luid() -> Option<u64> {
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let code = unsafe { ConvertInterfaceAliasToLuid(crate::system::wide("Tailscale").as_ptr(), &mut luid) };
+    (code == 0).then(|| unsafe { luid.Value })
+}
+
 pub fn is_tailscale(luid: u64) -> bool {
     adapter_name(luid) == "Tailscale"
 }
@@ -129,6 +135,8 @@ pub fn gateways() -> io::Result<Gateways> {
 #[derive(Default)]
 pub struct Adapter {
     pub address: Option<Ipv4Addr>,
+    /// Its first IPv6 address that isn't link-local.
+    pub address6: Option<Ipv6Addr>,
     pub dns: Vec<IpAddr>,
 }
 
@@ -164,9 +172,11 @@ pub fn adapter(luid: u64) -> io::Result<Adapter> {
         while !a.is_null() {
             if (*a).Luid.Value == luid {
                 let mut u = (*a).FirstUnicastAddress;
-                while !u.is_null() && out.address.is_none() {
-                    if let Some(IpAddr::V4(ip)) = socket_ip((*u).Address.lpSockaddr) {
-                        out.address = Some(ip);
+                while !u.is_null() {
+                    match socket_ip((*u).Address.lpSockaddr) {
+                        Some(IpAddr::V4(ip)) => out.address = out.address.or(Some(ip)),
+                        Some(IpAddr::V6(ip)) if ip.segments()[0] & 0xffc0 != 0xfe80 => out.address6 = out.address6.or(Some(ip)),
+                        _ => {}
                     }
                     u = (*u).Next;
                 }

@@ -28,6 +28,9 @@ CloseApplications=no
 
 [Files]
 Source: "..\target\release\waypoint.exe"; DestDir: "{app}"; DestName: "Waypoint.exe"; Flags: ignoreversion
+; Mullvad's signed driver for the optional per-program routing (fetched by driver-fetch.ps1), loaded only if switched on
+Source: "..\driver\mullvad-split-tunnel.sys"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "..\third-party\split-tunnel\*"; DestDir: "{app}\third-party\split-tunnel"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Waypoint"; Filename: "{app}\Waypoint.exe"
@@ -42,6 +45,7 @@ Filename: "{app}\Waypoint.exe"; Parameters: "--agent"; Flags: nowait skipifnotsi
 [UninstallRun]
 Filename: "{app}\Waypoint.exe"; Parameters: "--remove"; Flags: runhidden waituntilterminated; RunOnceId: "Remove"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im Waypoint.exe"; Flags: runhidden; RunOnceId: "Stop"
+Filename: "{sys}\sc.exe"; Parameters: "delete waypoint-split"; Flags: runhidden; RunOnceId: "Driver"
 
 [Code]
 var Fresh: Boolean;
@@ -62,6 +66,8 @@ begin
   if not Fresh then
     Exec(Old, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im Waypoint.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // a copy that was killed may have left the driver loaded, which would hold its file
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop waypoint-split', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(500);
   Result := '';
 end;

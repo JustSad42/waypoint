@@ -7457,12 +7457,13 @@ dependencies = [
 
 [[package]]
 name = "waypoint"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "app-update",
  "gpui-kit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "ureq",
  "windows-sys 0.59.0",
  "winresource",

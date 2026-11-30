@@ -1,19 +1,24 @@
 //! The window. It edits the settings file, reads status and runs tests; it exits completely when closed.
+mod activity;
 mod pages;
+mod programs;
 mod widgets;
 
+use crate::activity::{Latency, Program, Usage};
+use crate::diagnose::{self, Finding, Fix};
 use crate::engine::{self, Status};
 use crate::probe::{self, Comparison};
 use crate::rules::{parse_target, save_json, Config, Mode, Profile, Rule, Target};
-use crate::system;
+use crate::{net, system};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-actions!(waypoint, [ShowHome, ShowRules, ShowTest, ShowSettings, Undo]);
+actions!(waypoint, [ShowHome, ShowRules, ShowPrograms, ShowActivity, ShowTest, ShowSettings, Undo]);
 
 const REPO: &str = "JustSad42/waypoint";
 const UNDO_STEPS: usize = 30;
@@ -37,6 +42,8 @@ fn config_path() -> std::path::PathBuf {
 pub enum Page {
     Home,
     Rules,
+    Programs,
+    Activity,
     Test,
     Settings,
 }
@@ -81,6 +88,17 @@ pub struct App {
     pub tested_input: String,
     pub scanned: Job<Vec<(String, usize)>>,
     pub toast: Option<Toast>,
+    pub usage: Usage,
+    pub latency: Latency,
+    /// Open connections by program, kept fresh while the Activity page shows.
+    pub connections: Vec<Program>,
+    /// Names Windows looked up recently, and the filter typed over them.
+    pub names: Job<Vec<(String, Vec<IpAddr>)>>,
+    pub name_filter: Entity<InputState>,
+    pub speed: Job<(Option<f64>, Option<f64>)>,
+    pub diagnosis: Job<Vec<Finding>>,
+    /// Set while the connection list is being refreshed, so only one refresher runs.
+    watching: bool,
     history: Vec<(Vec<Profile>, usize)>,
     toasts: u64,
     pub update: Option<String>,
@@ -98,7 +116,7 @@ fn describe(word: &str) -> Result<String, String> {
         Target::Net(p) => format!("Address range {p}"),
         Target::Domain { name, wildcard: true } => format!("{name} and all its subdomains"),
         Target::Domain { name, .. } => format!("Website {name}"),
-        Target::League => "League of Legends".into(),
+        Target::Preset(p) => p.name.into(),
     })
 }
 
@@ -109,6 +127,7 @@ impl App {
         let test = input("A website, image link or IP address", cx);
         let scan = input("Link of the page with missing pictures", cx);
         let profile_name = input("Name, such as Gaming", cx);
+        let name_filter = input("Filter by name", cx);
         let enter = |event: &InputEvent| matches!(event, InputEvent::PressEnter { .. });
         let subscriptions = vec![
             cx.subscribe_in(&add, window, move |this, state, event, window, cx| {
@@ -127,6 +146,11 @@ impl App {
             cx.subscribe_in(&scan, window, move |this, _, event, _, cx| {
                 if enter(event) {
                     this.run_scan(cx);
+                }
+            }),
+            cx.subscribe_in(&name_filter, window, move |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(&profile_name, window, move |this, _, event, window, cx| {
@@ -155,6 +179,14 @@ impl App {
             tested_input: String::new(),
             scanned: Job::Idle,
             toast: None,
+            usage: Usage::default(),
+            latency: Latency::default(),
+            connections: vec![],
+            names: Job::Idle,
+            name_filter,
+            speed: Job::Idle,
+            diagnosis: Job::Idle,
+            watching: false,
             history: vec![],
             toasts: 0,
             update: None,
@@ -191,12 +223,17 @@ impl App {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e)),
         };
-        let status = std::fs::read(system::data_dir().join("status.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        fn read<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {
+            std::fs::read(system::data_dir().join(file)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        }
+        let status = read("status.json");
+        let (usage, latency): (Usage, Latency) = (read("usage.json"), read("latency.json"));
         let running = system::is_claimed(system::AGENT);
         let timed = config.paused_until > 0 || config.profile().list().iter().any(|r| r.until > 0);
         let minute = if timed { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60) } else { 0 };
-        let changed = config != self.config || broken != self.broken || status != self.status || running != self.running || minute != self.minute;
+        let changed = config != self.config || broken != self.broken || status != self.status || running != self.running || minute != self.minute || usage != self.usage || latency != self.latency;
         (self.config, self.broken, self.status, self.running, self.minute) = (config, broken, status, running, minute);
+        (self.usage, self.latency) = (usage, latency);
         changed
     }
 
@@ -483,7 +520,125 @@ impl App {
 
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        if page == Page::Activity {
+            self.watch_connections(cx);
+            if matches!(self.names, Job::Idle) {
+                self.load_names(cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// Refreshes the connection list every few seconds, only while its page is showing.
+    fn watch_connections(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.watching, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let list = cx
+                    .background_executor()
+                    .spawn(async {
+                        let g = net::gateways().unwrap_or_default();
+                        let addresses = |gateways: [Option<net::Gateway>; 2]| -> Vec<IpAddr> {
+                            let adapters = gateways.into_iter().flatten().filter_map(|g| net::adapter(g.luid).ok());
+                            adapters.flat_map(|a| a.address.map(IpAddr::V4).into_iter().chain(a.address6.map(IpAddr::V6))).collect()
+                        };
+                        crate::activity::group(&crate::activity::connections(), &addresses([g.exit4, g.exit6]), &addresses([g.direct4, g.direct6]), system::process_path)
+                    })
+                    .await;
+                let go_on = this.update(cx, |this, cx| {
+                    this.connections = list;
+                    cx.notify();
+                    this.watching = this.page == Page::Activity;
+                    this.watching
+                });
+                if !matches!(go_on, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_names(&mut self, cx: &mut Context<Self>) {
+        self.names = Job::Running;
+        cx.notify();
+        Self::in_background(cx, crate::activity::recent_names, |this, result, _| this.names = Job::Done(result));
+    }
+
+    pub fn run_speed(&mut self, cx: &mut Context<Self>) {
+        self.speed = Job::Running;
+        cx.notify();
+        Self::in_background(cx, probe::speed, |this, result, _| this.speed = Job::Done(result));
+    }
+
+    pub fn run_diagnosis(&mut self, cx: &mut Context<Self>) {
+        let (input, config, status) = (self.test.read(cx).value().to_string(), self.config.clone(), self.status.clone());
+        self.diagnosis = Job::Running;
+        cx.notify();
+        Self::in_background(cx, move || Ok(diagnose::run(&config, status, &input)), |this, result, _| this.diagnosis = Job::Done(result));
+    }
+
+    pub fn fix(&mut self, fix: Fix, cx: &mut Context<Self>) {
+        match fix {
+            Fix::Start => self.start_agent(cx),
+            Fix::TurnOn => {
+                self.change(cx, |c| (c.on, c.paused_until) = (true, 0));
+            }
+            Fix::UseExit => match self.exit.clone() {
+                Some(node) => self.use_exit_node(node.address, cx),
+                None => self.say("Tailscale offers no exit node right now.", true, false, cx),
+            },
+            Fix::Add(what) => {
+                self.add_text(&what, 0, cx);
+            }
+        }
+        self.diagnosis = Job::Idle;
+        cx.notify();
+    }
+
+    /// Adds a program to those that skip the exit node.
+    pub fn add_program(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let mut result = Ok(());
+        if !self.change(cx, |c| result = c.add_app(path)) {
+            return false;
+        }
+        match result {
+            Ok(()) if self.config.apps_on => self.say("Added. Restart the program so all its connections move.", false, true, cx),
+            Ok(()) => self.say("Added. Switch on per-program routing on the Programs page to use it.", false, true, cx),
+            Err(ref e) => self.say(e.clone(), true, false, cx),
+        }
+        result.is_ok()
+    }
+
+    pub fn add_league_programs(&mut self, cx: &mut Context<Self>) {
+        Self::in_background(cx, system::league_programs, |this, found, cx| {
+            if found.is_empty() {
+                return this.say("League of Legends wasn't found. Use \"Choose program\" and pick it.", true, false, cx);
+            }
+            for path in &found {
+                if !this.add_program(path, cx) {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn choose_program(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Add".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                for path in paths {
+                    if !this.add_program(&path.to_string_lossy(), cx) {
+                        break;
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -494,6 +649,8 @@ impl Render for App {
             .key_context("Waypoint")
             .on_action(cx.listener(|this, _: &ShowHome, _, cx| this.show(Page::Home, cx)))
             .on_action(cx.listener(|this, _: &ShowRules, _, cx| this.show(Page::Rules, cx)))
+            .on_action(cx.listener(|this, _: &ShowPrograms, _, cx| this.show(Page::Programs, cx)))
+            .on_action(cx.listener(|this, _: &ShowActivity, _, cx| this.show(Page::Activity, cx)))
             .on_action(cx.listener(|this, _: &ShowTest, _, cx| this.show(Page::Test, cx)))
             .on_action(cx.listener(|this, _: &ShowSettings, _, cx| this.show(Page::Settings, cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
@@ -510,8 +667,10 @@ pub fn run() {
         cx.bind_keys([
             KeyBinding::new("ctrl-1", ShowHome, None),
             KeyBinding::new("ctrl-2", ShowRules, None),
-            KeyBinding::new("ctrl-3", ShowTest, None),
-            KeyBinding::new("ctrl-4", ShowSettings, None),
+            KeyBinding::new("ctrl-3", ShowPrograms, None),
+            KeyBinding::new("ctrl-4", ShowActivity, None),
+            KeyBinding::new("ctrl-5", ShowTest, None),
+            KeyBinding::new("ctrl-6", ShowSettings, None),
             KeyBinding::new("ctrl-z", Undo, Some("Waypoint")),
         ]);
         let mut options = TitleBar::window_options();

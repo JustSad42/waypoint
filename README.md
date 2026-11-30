@@ -7,7 +7,7 @@ Choose which sites and addresses use your Tailscale exit node on Windows.
 - **All via the exit node, except…** Listed sites and addresses use your normal connection.
 - **All direct, except…** Only listed sites and addresses use the exit node.
 
-Each mode keeps its own list, and each **profile** has its own mode and lists. An exit node must be selected in
+Each mode keeps its own list, and each **profile** has its own mode and lists (programs included). An exit node must be selected in
 Tailscale; Waypoint offers to select one.
 
 ## Use
@@ -18,16 +18,26 @@ Tailscale; Waypoint offers to select one.
 - **League of Legends** covers Riot's game network (AS6507), always or only while the client runs. Login, store and
   patch downloads use other companies' servers and are not covered. Riot's servers ignore tests from outside:
   compare the in-game ping (Ctrl+F) with the rule on and off.
+- **Ready-made rules** for Steam, Battle.net and Roblox cover each company's own network.
+- **Programs** (off by default): chosen programs, and the ones they start, use your normal connection. This loads
+  [Mullvad's signed split tunnel driver](third-party/split-tunnel/NOTICE.txt); switching it off removes the driver.
+- **Activity** lists open connections by program and recently looked-up sites, each with one-click rules.
+- **Why isn't this working?** checks the usual causes and offers fixes. **Download speed test** compares both ways.
+- Home shows the exit node's response time and the data used through each connection.
 - **Pause** for 15 minutes or an hour from the window or the tray.
 - **Profiles** switch from the sidebar, the tray, or Ctrl+Alt+W.
 - **Undo** (Ctrl+Z), export and import cover rules and profiles.
 - Notifications tell you when the exit node stops answering or a rule stops working.
 - Closing the window leaves routing on. The tray icon can be hidden; open Waypoint again from the Start menu.
-- Keyboard: Tab moves, Space or Enter presses, Ctrl+1 to 4 switch pages.
+- Keyboard: Tab moves, Space or Enter presses, Ctrl+1 to 6 switch pages.
 
 ## Limits
 
-- Rules are by destination. Per-program rules are not possible without a network driver.
+- Per-program routing applies in "All via the exit node" mode. Switching it on or changing the list drops those
+  programs' connections. Their name lookups still go through Tailscale. Some may fail to talk to other software on
+  this PC over UDP, or to receive local broadcasts (driver limitations). It can't run beside Mullvad VPN.
+- While it is on, any program that deliberately connects from the normal adapter's address is let through too.
+- Data figures are estimates; open connections list TCP only (not most game or call traffic).
 - IPv6 is supported but has not been tried on a connection that has IPv6. Without it, listed names are answered
   with IPv4 addresses only.
 - A plain domain rule covers the name and its `www.` form; use `*.example.com` for all subdomains.
@@ -35,8 +45,8 @@ Tailscale; Waypoint offers to select one.
 - In "All direct" mode, unlisted names are still looked up through Tailscale's DNS.
 - Waypoint adds a top-priority Windows firewall exception for what goes direct, because Tailscale blocks it otherwise.
   Your own Windows Firewall **outbound block** rules do not apply to those destinations (in "All direct" mode: to any).
-- If the background process is force-killed, the destinations that went direct are unreachable for up to 30 seconds,
-  until its routes expire.
+- If the background process is force-killed or crashes it is started again. Destinations that went direct may be
+  unreachable for up to 30 seconds. Chosen programs keep working.
 - Needs administrator rights, to change routes, firewall exceptions and name rules.
 
 ## How it works
@@ -49,5 +59,6 @@ button that selects an exit node.
 
 ## Build
 
-`cargo test` then `cargo build --release`. Installer: `iscc /DAppVersion=0.2.0 installer\setup.iss`.
+`cargo test` then `cargo build --release`. Installer: `.\driver-fetch.ps1`, then
+`iscc /DAppVersion=0.3.0 installer\setup.iss`.
 Releases: bump the version in `Cargo.toml`, push a matching `v*` tag.
