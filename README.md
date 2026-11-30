@@ -2,6 +2,17 @@
 
 Choose which sites and addresses use your Tailscale exit node on Windows.
 
+![Home: all traffic via the exit node except the list, with rules, routes, exit node response and data used](docs/screenshots/home.png)
+
+| | |
+|---|---|
+| ![Rules that skip the exit node](docs/screenshots/rules.png) | ![Programs that skip the exit node](docs/screenshots/programs.png) |
+| **Rules:** paste a link, domain, wildcard or address. | **Programs:** choose which apps use your normal connection. |
+| ![Settings and profiles](docs/screenshots/settings.png) |  |
+| **Settings:** tray, notifications, profiles and backup. |  |
+
+<sub>The exit node, rules and figures in these pictures are made up.</sub>
+
 ## Two modes
 
 - **All via the exit node, except…** Listed sites and addresses use your normal connection.
